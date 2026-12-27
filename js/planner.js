@@ -237,7 +237,7 @@
     return missingList;
   }
 
-  // 培育规划：给定库存（fullId -> 0/1/2，2 表示 2 株及以上），算出买什么、按什么顺序培育
+  // 培育规划：给定库存（fullId -> 实际株数，0–99 的整数），算出买什么、按什么顺序培育
   // 每株花只能占一个“亲本位”：同一花色若出现在两对不同的亲本里，需要两株（池子会被占用）。
   function plan(model, targetId, invIn, opts) {
     var eng = createEngine(model, invIn, opts);
@@ -348,6 +348,25 @@
     });
   }
 
+  // 按当前库存（真实数量）算每一步「现在最多能开几对」：把现有库存尽量用上、按步骤顺序占用，
+  // 同一株只当一次亲本；后代今天还不能当亲本，所以不计入。多开几对 = 并行多攒子代、更快凑齐下一步。
+  // steps 与 plan().steps 相同（按代数升序）；返回 { pairs: [与 steps 对齐], totalPairs, plants }（plants = 用到的亲本株数）
+  function startNow(model, steps, invIn) {
+    var pool = {};
+    Object.keys(invIn || {}).forEach(function (k) { pool[k] = Math.max(0, Math.floor(Number(invIn[k]) || 0)); });
+    var pairs = [], total = 0, plants = 0;
+    (steps || []).forEach(function (st) {
+      var can = st.a === st.b ? Math.floor((pool[st.a] || 0) / 2) : Math.min(pool[st.a] || 0, pool[st.b] || 0);
+      var n = Math.max(0, can | 0);
+      if (n > 0) {
+        if (st.a === st.b) pool[st.a] -= n * 2; else { pool[st.a] -= n; pool[st.b] -= n; }
+        total += n; plants += n * 2;
+      }
+      pairs.push(n);
+    });
+    return { pairs: pairs, totalPairs: total, plants: plants };
+  }
+
   // 今日品质上限：today 形如 {0: 已得, 1: 已得, 2: 已得, 3: 已得}
   function capStatus(today) {
     var caps = (MECH && MECH.caps && MECH.caps.value) || { 0: 10, 1: 10, 2: 8, 3: 6 };
@@ -392,7 +411,7 @@
     buildModel: buildModel, buildDefaultModel: buildDefaultModel,
     pairKey: pairKey, allowed: allowed, primaryRecipe: primaryRecipe, recipeForPair: recipeForPair,
     generation: generation, getTree: getTree, plan: plan, planMulti: planMulti, schedule: schedule,
-    canBreedNow: canBreedNow, nextTargets: nextTargets,
+    canBreedNow: canBreedNow, nextTargets: nextTargets, startNow: startNow,
     capStatus: capStatus, formulaText: formulaText, tierName: tierName, tierLabel: tierLabel,
     searchColors: searchColors, searchText: searchText, degradationTimes: degradationTimes,
     pyOf: pyOf, pyInitials: pyInitials

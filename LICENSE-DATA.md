@@ -10,6 +10,8 @@
 
 `docs/` 下的界面截图同样采用 CC BY-NC-SA 4.0。
 
+`js/art.js` 里的花色插图（以及界面上由它渲染出的花朵图案）是本项目按花形和花色自绘的 SVG 示意图，不是游戏原图，同样按 CC BY-NC-SA 4.0 提供。游戏内的花卉美术、图标与截图著作权归米哈游 / HoYoverse 所有，本项目没有打包任何官方美术资源；如果你要替换成自己的图片，请自行确认素材授权。
+
 Data files (`data/*.js`), the in-page explanatory texts, screenshots under `docs/` and this documentation are licensed under
 Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0).
 

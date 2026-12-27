@@ -234,3 +234,47 @@ test('最早天数估算：受每日上限约束时按天累加，后续步骤�
   // 今天蓝色已得 8（还剩 2 个名额）→ 今天就能完成紫霞，黑绒也在今天
   expect(P.schedule(model, res.steps, { 1: 8 }).days).toEqual([1, 1]);
 });
+
+test('库存按实际株数：青百合 1 株只缺 1 株，2 株及以上不用再买', () => {
+  expect(P.plan(model, 'lily-K', {}, {}).buys).toEqual([{ id: 'lily-C', count: 2 }]);
+  expect(P.plan(model, 'lily-K', { 'lily-C': 1 }, {}).buys).toEqual([{ id: 'lily-C', count: 1 }]);
+  expect(P.plan(model, 'lily-K', { 'lily-C': 2 }, {}).buys).toEqual([]);
+  // 多出来的库存留着，不会被多算成步骤
+  const r5 = P.plan(model, 'lily-K', { 'lily-C': 5 }, {});
+  expect(r5.steps.map((s) => [s.out, s.count])).toEqual([['lily-V', 2], ['lily-K', 1]]);
+  expect(r5.buys).toEqual([]);
+  expect(r5.ok).toBe(true);
+});
+
+test('现在能开几对：把库存尽量用上、按步骤顺序占用，后代今天不算', () => {
+  const steps = P.plan(model, 'lily-K', {}, {}).steps; // 紫霞：青×青；黑绒：紫霞×紫霞
+  expect(P.startNow(model, steps, {})).toEqual({ pairs: [0, 0], totalPairs: 0, plants: 0 });
+  expect(P.startNow(model, steps, { 'lily-C': 1 })).toEqual({ pairs: [0, 0], totalPairs: 0, plants: 0 });
+  // 2 株青百合只能开 1 对青×青；3 株也是 1 对（剩下 1 株不够一对）
+  expect(P.startNow(model, steps, { 'lily-C': 2 })).toEqual({ pairs: [1, 0], totalPairs: 1, plants: 2 });
+  expect(P.startNow(model, steps, { 'lily-C': 3 })).toEqual({ pairs: [1, 0], totalPairs: 1, plants: 2 });
+  // 5 株青百合 → 2 对青×青（用掉 4 株）；紫霞要等长出来，今天黑绒还开不了
+  expect(P.startNow(model, steps, { 'lily-C': 5 })).toEqual({ pairs: [2, 0], totalPairs: 2, plants: 4 });
+  // 青 5 + 紫霞 2 → 2 对青×青 + 1 对紫霞×紫霞
+  expect(P.startNow(model, steps, { 'lily-C': 5, 'lily-V': 2 })).toEqual({ pairs: [2, 1], totalPairs: 3, plants: 6 });
+  // 只有紫霞 2 株 → 只能开 1 对紫霞×紫霞
+  expect(P.startNow(model, steps, { 'lily-V': 2 })).toEqual({ pairs: [0, 1], totalPairs: 1, plants: 2 });
+  // 只有目标本身 → 一对也开不了
+  expect(P.startNow(model, steps, { 'lily-K': 1 }).totalPairs).toBe(0);
+});
+
+test('现在能开几对：风铃草四步，同一步可多开、后面的步骤等子代', () => {
+  const res = P.plan(model, 'bell-G', { 'bell-C': 3, 'bell-Y': 4, 'bell-W': 4 }, {});
+  // 淡蓝（青×黄）、浅粉（白×白）、绯粉（黄×浅粉）、星漫（淡蓝×绯粉）
+  expect(res.steps.map((s) => s.out)).toEqual(['bell-B', 'bell-P', 'bell-F', 'bell-G']);
+  // 青 3 + 黄 4 → 3 对淡蓝；白 4 → 2 对浅粉；绯粉、星漫要等前面的子代
+  expect(P.startNow(model, res.steps, { 'bell-C': 3, 'bell-Y': 4, 'bell-W': 4 })).toEqual({ pairs: [3, 2, 0, 0], totalPairs: 5, plants: 10 });
+  expect(P.startNow(model, res.steps, { 'bell-C': 2, 'bell-W': 2 })).toEqual({ pairs: [0, 1, 0, 0], totalPairs: 1, plants: 2 });
+});
+
+test('现在能开几对：多目标合并步骤时也按库存占用', () => {
+  const res = P.planMulti(model, ['lily-V', 'lily-K'], {}, {});
+  expect(res.steps.map((s) => [s.out, s.count])).toEqual([['lily-V', 3], ['lily-K', 1]]);
+  expect(P.startNow(model, res.steps, { 'lily-C': 6 })).toEqual({ pairs: [3, 0], totalPairs: 3, plants: 6 });
+  expect(P.startNow(model, res.steps, { 'lily-C': 4, 'lily-V': 2 })).toEqual({ pairs: [2, 1], totalPairs: 3, plants: 6 });
+});

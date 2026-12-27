@@ -149,5 +149,47 @@
     };
   }
 
-  return { BLOCK: BLOCK, isPlant: isPlant, neighbors8: neighbors8, analyze: analyze };
+  // 按 8 格规则生成「互不干扰」的亲本排布：
+  //  - 一对亲本横着相邻放在一行，下一对隔开 4 列（两对的可达区域不重叠）
+  //  - 下一排放到 3 行之后（上下两对的可达区域不重叠）
+  // 这样每对亲本都有 10 个专属空格，一株花只挨着自己的伴侣，没有串色/抢空位。
+  // jobs: [{ a, b, pairs }]，按优先级排列；returns { grid, rows, cols, placed: [{r,c,a,b,job}], skipped: [{a,b,pairs,job}], capacity, perRow, bands }
+  function suggest(model, jobs, rows, cols, opts) {
+    rows = Math.max(0, rows | 0); cols = Math.max(0, cols | 0);
+    var grid = [];
+    for (var r0 = 0; r0 < rows; r0++) { grid.push(new Array(cols).fill(null)); }
+    var bandCount = rows >= 3 ? Math.floor(rows / 3) : 0;
+    var perRow = cols >= 2 ? Math.floor((cols - 2) / 4) + 1 : 0;
+    var slots = [];
+    if (bandCount && perRow) {
+      var spanX = (perRow - 1) * 4 + 2;
+      var xPad = Math.floor((cols - spanX) / 2);
+      var yPad = Math.floor((rows - bandCount * 3) / 2);
+      for (var bi = 0; bi < bandCount; bi++) {
+        var rr = yPad + bi * 3 + 1;
+        for (var si = 0; si < perRow; si++) slots.push({ r: rr, c: xPad + si * 4 });
+      }
+    }
+    var placed = [], skipped = [], used = 0;
+    (jobs || []).forEach(function (job, ji) {
+      if (!job) return;
+      var want = Math.max(0, parseInt(job.pairs, 10) || 0);
+      if (!want) return;
+      var a = job.a, b = job.b;
+      var ok = !!(model && model.colors && model.colors.has(a) && model.colors.has(b) && typeof model.recipeForPair === 'function' && model.recipeForPair(a, b, opts));
+      if (!ok) { skipped.push({ a: a, b: b, pairs: want, job: ji }); return; }
+      var put = 0;
+      for (var i = 0; i < want; i++) {
+        if (used >= slots.length) break;
+        var s = slots[used++];
+        grid[s.r][s.c] = a; grid[s.r][s.c + 1] = b;
+        placed.push({ r: s.r, c: s.c, a: a, b: b, job: ji });
+        put++;
+      }
+      if (put < want) skipped.push({ a: a, b: b, pairs: want - put, job: ji });
+    });
+    return { grid: grid, rows: rows, cols: cols, placed: placed, skipped: skipped, capacity: slots.length, perRow: perRow, bands: bandCount };
+  }
+
+  return { BLOCK: BLOCK, isPlant: isPlant, neighbors8: neighbors8, analyze: analyze, suggest: suggest };
 });
