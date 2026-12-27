@@ -1,0 +1,780 @@
+/* 星布谷地 · 花圃 — 界面逻辑（无框架，经典脚本，file:// 可运行） */
+(function () {
+  'use strict';
+  var P = window.XBGDPlanner, G = window.XBGDGarden, MECH = window.XBGD_MECHANICS;
+  var model = P.buildDefaultModel();
+  var STORE = 'xbgd-garden-v1';
+  var TABS = ['atlas', 'lookup', 'planner', 'garden', 'about'];
+
+  function $(sel, el) { return (el || document).querySelector(sel); }
+  function $all(sel, el) { return Array.prototype.slice.call((el || document).querySelectorAll(sel)); }
+  function C(id) { return model.colors.get(id); }
+  function S(id) { return model.species.get(id); }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function sw(id, cls) {
+    var c = C(id); if (!c) return '';
+    return '<span class="sw ' + (c.hex2 ? 'two ' : '') + 't' + c.tier + ' ' + (cls || '') + '" style="--c1:' + c.hex + (c.hex2 ? ';--c2:' + c.hex2 : '') + '"></span>';
+  }
+  function tierBadge(t) { return '<span class="tier t' + t + '">' + P.tierName(t) + ' ' + P.tierLabel(t) + '</span>'; }
+  function pairHTML(aId, bId) {
+    return '<span class="pair">' + sw(aId, 'xs') + '<span>' + esc(C(aId).full) + '</span><span class="op">×</span>' + sw(bId, 'xs') + '<span>' + esc(C(bId).full) + '</span></span>';
+  }
+  function formulaHTML(aId, bId, outId) {
+    return '<span class="formula">' + pairHTML(aId, bId.length ? bId : aId) + '<span class="op">→</span><span class="pair">' + sw(outId, 'xs') + '<span>' + esc(C(outId).full) + '</span></span></span>';
+  }
+
+  /* ---------- 状态 ---------- */
+  function defaultGrid(rows, cols) {
+    var g = [];
+    for (var r = 0; r < rows; r++) { g.push(new Array(cols).fill(null)); }
+    return g;
+  }
+  function defaultState() {
+    return {
+      tab: 'atlas', includeUnverified: false, owned: {}, today: { 0: 0, 1: 0, 2: 0, 3: 0 },
+      atlas: { species: 'all', tier: 'all', missing: false, q: '' },
+      lookup: { species: 'lily', target: 'lily-K' },
+      planner: { species: 'lily', target: 'lily-K' },
+      garden: { rows: 6, cols: 8, grid: defaultGrid(6, 8), species: 'lily', tool: 'lily-C', showHeat: true }
+    };
+  }
+  function load() {
+    var st = defaultState();
+    try {
+      var raw = localStorage.getItem(STORE);
+      if (!raw) return st;
+      var saved = JSON.parse(raw);
+      if (saved && typeof saved === 'object') {
+        st.includeUnverified = !!saved.includeUnverified;
+        if (saved.owned && typeof saved.owned === 'object') {
+          Object.keys(saved.owned).forEach(function (k) { if (model.colors.has(k) && saved.owned[k] > 0) st.owned[k] = Math.min(2, saved.owned[k] | 0); });
+        }
+        if (saved.today) [0, 1, 2, 3].forEach(function (t) { st.today[t] = Math.max(0, saved.today[t] | 0); });
+        if (saved.atlas) { st.atlas.species = model.species.has(saved.atlas.species) || saved.atlas.species === 'all' ? saved.atlas.species : 'all'; st.atlas.tier = ['all', '0', '1', '2', '3'].indexOf(String(saved.atlas.tier)) >= 0 ? String(saved.atlas.tier) : 'all'; st.atlas.missing = !!saved.atlas.missing; st.atlas.q = String(saved.atlas.q || ''); }
+        if (saved.lookup && model.colors.has(saved.lookup.target)) { st.lookup.target = saved.lookup.target; st.lookup.species = C(saved.lookup.target).species; }
+        if (saved.planner && model.colors.has(saved.planner.target)) { st.planner.target = saved.planner.target; st.planner.species = C(saved.planner.target).species; }
+        if (saved.garden) {
+          var gr = saved.garden, rows = Math.max(3, Math.min(12, gr.rows | 0 || 6)), cols = Math.max(3, Math.min(14, gr.cols | 0 || 8));
+          var grid = defaultGrid(rows, cols);
+          if (Array.isArray(gr.grid)) for (var r = 0; r < rows; r++) for (var c = 0; c < cols; c++) {
+            var v = gr.grid[r] && gr.grid[r][c];
+            grid[r][c] = (v === 'X' || model.colors.has(v)) ? v : null;
+          }
+          st.garden = { rows: rows, cols: cols, grid: grid, species: model.species.has(gr.species) ? gr.species : 'lily', tool: 'lily-C', showHeat: gr.showHeat !== false };
+          var t = gr.tool;
+          st.garden.tool = (t === 'open' || t === 'block' || model.colors.has(t)) ? t : 'lily-C';
+        }
+      }
+    } catch (e) { /* 本地存储不可用或数据损坏时用默认状态 */ }
+    return st;
+  }
+  var state = load();
+  var ui = { atlasSpecies: 'lily', plannerSpecies: state.planner.species, highlight: null, highlightTimer: null };
+  var saveTimer = null;
+  function save() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () {
+      try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) { /* ignore */ }
+    }, 120);
+  }
+
+  function setTab(tab) {
+    if (TABS.indexOf(tab) < 0) tab = 'atlas';
+    state.tab = tab;
+    try { history.replaceState(null, '', '#' + tab); } catch (e) { location.hash = tab; }
+    render();
+  }
+  function opts() { return { includeUnverified: state.includeUnverified }; }
+
+  function render() {
+    $all('.tab').forEach(function (b) { b.classList.toggle('on', b.dataset.tab === state.tab); });
+    TABS.forEach(function (t) { var el = $('#view-' + t); if (el) el.hidden = (t !== state.tab); });
+    var unv = $('#incUnv'); if (unv) unv.checked = !!state.includeUnverified;
+    if (state.tab === 'atlas') renderAtlas();
+    else if (state.tab === 'lookup') renderLookup();
+    else if (state.tab === 'planner') renderPlanner();
+    else if (state.tab === 'garden') renderGarden();
+    else if (state.tab === 'about') renderAbout();
+    save();
+  }
+
+  /* ---------- 图鉴 ---------- */
+  function allRecipesOf(colorId) { return model.recipesByOut.get(colorId) || []; }
+  function successorsOf(colorId) {
+    var out = [];
+    model.recipes.forEach(function (r) {
+      if ((r.a === colorId || r.b === colorId) && P.allowed(r, opts())) out.push(r);
+    });
+    return out;
+  }
+  function ownedCount(speciesId) {
+    return model.colorsBySpecies.get(speciesId).filter(function (c) { return (state.owned[c.id] || 0) > 0; }).length;
+  }
+  function renderAtlas() {
+    var a = state.atlas;
+    var html = '<div class="card"><div class="filters">' +
+      '<div class="filter-line"><label>花种</label><div class="chips" id="atlas-species">' +
+      '<button class="chip' + (a.species === 'all' ? ' on' : '') + '" data-atlas-species="all">全部</button>' +
+      model.speciesOrder.map(function (sid) {
+        var sp = S(sid);
+        return '<button class="chip' + (a.species === sid ? ' on' : '') + '" data-atlas-species="' + sid + '">' + esc(sp.name) + '<span class="n">' + ownedCount(sid) + '/' + sp.colors.length + '</span></button>';
+      }).join('') +
+      '</div></div>' +
+      '<div class="filter-line"><label>品质</label><div class="chips" id="atlas-tier">' +
+      '<button class="chip' + (a.tier === 'all' ? ' on' : '') + '" data-atlas-tier="all">全部</button>' +
+      [0, 1, 2, 3].map(function (t) { return '<button class="chip' + (a.tier === String(t) ? ' on' : '') + '" data-atlas-tier="' + t + '">' + tierBadge(t) + '</button>'; }).join('') +
+      '</div></div>' +
+      '<div class="filter-line"><label>查找</label>' +
+      '<input type="text" id="atlas-q" placeholder="花色名 / 别名，如 香槟、松叶牡丹" value="' + esc(a.q) + '" style="flex:1;min-width:180px;max-width:320px">' +
+      '<button class="btn sm' + (a.missing ? ' on' : '') + '" id="atlas-missing" data-act="atlas-missing">只看未拥有</button>' +
+      '<span class="small muted" id="atlas-sum"></span></div>' +
+      '</div></div>' +
+      '<div id="atlas-list"></div>';
+    $('#view-atlas').innerHTML = html;
+    renderAtlasList();
+  }
+  function renderAtlasList() {
+    var a = state.atlas, box = $('#atlas-list'); if (!box) return;
+    var q = a.q.trim().toLowerCase();
+    var total = 0, shown = 0;
+    var html = '';
+    model.speciesOrder.forEach(function (sid) {
+      if (a.species !== 'all' && a.species !== sid) return;
+      var sp = S(sid);
+      var list = model.colorsBySpecies.get(sid).filter(function (c) {
+        if (a.tier !== 'all' && c.tier !== Number(a.tier)) return false;
+        if (a.missing && (state.owned[c.id] || 0) > 0) return false;
+        if (q && (c.full + ' ' + sp.name + ' ' + c.label + ' ' + (c.alias || '')).toLowerCase().indexOf(q) < 0) return false;
+        return true;
+      });
+      total += sp.colors.length;
+      if (!list.length) return;
+      shown += 1;
+      html += '<section class="species-block"><div class="species-head"><h2>' + esc(sp.name) + '</h2><span class="origin">' + esc(sp.category) + '</span><span class="origin">' + esc(sp.origin) + '</span>' +
+        '<span class="prog">已拥有 ' + ownedCount(sid) + ' / ' + sp.colors.length + '</span></div><div class="cards">' +
+        list.map(cardHTML).join('') + '</div></section>';
+    });
+    box.innerHTML = html || '<div class="empty">没有符合条件的花色。试试清空搜索或切换筛选。</div>';
+    var sum = $('#atlas-sum');
+    if (sum) {
+      var allOwned = 0; model.colors.forEach(function (c) { if ((state.owned[c.id] || 0) > 0) allOwned++; });
+      sum.textContent = '共 ' + model.colors.size + ' 种花色，已拥有 ' + allOwned + ' 种；当前显示 ' + shown + ' 个花种';
+    }
+  }
+  function cardHTML(c) {
+    var own = state.owned[c.id] || 0;
+    var recs = allRecipesOf(c.id);
+    var verified = recs.filter(function (r) { return r.status === 'verified'; });
+    var others = recs.filter(function (r) { return r.status !== 'verified'; });
+    var recipeHTML;
+    if (c.base) {
+      recipeHTML = '基础色 · 来源：' + esc(S(c.species).origin);
+    } else if (verified.length) {
+      recipeHTML = verified.map(function (r) {
+        return (r.a === r.b ? '自交：' : '亲本：') + '<b>' + esc(C(r.a).full) + '</b> × <b>' + esc(C(r.b).full) + '</b>' + (r.a === r.b ? '（需 2 株）' : '');
+      }).join('<br>') + (others.length ? '<br><span class="tag warn">另有 ' + others.length + ' 条待验证写法</span>' : '');
+    } else if (others.length) {
+      recipeHTML = '<span class="tag warn">配方待验证</span> ' + others.map(function (r) { return '候选：' + esc(C(r.a).full) + ' × ' + esc(C(r.b).full); }).join('；');
+    } else {
+      recipeHTML = '<span class="tag info">配方尚未发现</span> 花色存在，社区暂无可靠配方';
+    }
+    var succ = successorsOf(c.id);
+    var succHTML = succ.length ? '<div class="small muted">可配出：' + succ.map(function (r) { return esc(C(r.out).full); }).join('、') + '</div>' : '';
+    var pending = !c.base && !verified.length;
+    var nextLabel = own === 0 ? '未拥有' : (own === 1 ? '1 株' : '2+ 株');
+    return '<article class="fcard' + (own ? ' own' : '') + (pending ? ' pending' : '') + '" data-card="' + c.id + '" tabindex="0">' +
+      '<div class="fc-top">' + sw(c.id, 'lg') + '<div><div class="fc-name">' + esc(c.full) + '</div><div class="fc-sub">' + tierBadge(c.tier) +
+      (c.base ? '<span class="tag">基础色</span>' : '') + (pending ? '<span class="tag warn">待验证</span>' : '') +
+      (c.alias ? '<span class="tag">又称 ' + esc(c.alias) + '</span>' : '') + '</div></div></div>' +
+      '<div class="fc-recipe">' + recipeHTML + '</div>' + succHTML +
+      '<div class="fc-foot"><button class="own-btn c' + own + '" data-act="own" data-id="' + c.id + '" title="点击切换：未拥有 → 1 株 → 2 株及以上">' + nextLabel + '</button>' +
+      '<span class="spacer"></span>' +
+      (c.base ? '' : '<button class="btn sm ghost" data-go-plan="' + c.id + '">规划</button>') +
+      '<button class="btn sm ghost" data-go-lookup="' + c.id + '">反查</button></div>' +
+      '</article>';
+  }
+  function cycleOwn(id) {
+    var cur = state.owned[id] || 0;
+    var next = (cur + 1) % 3;
+    if (next === 0) delete state.owned[id]; else state.owned[id] = next;
+  }
+
+  /* ---------- 配方反查 ---------- */
+  function speciesColorPicker(prefix, speciesId, targetId, opts2) {
+    opts2 = opts2 || {};
+    var sp = S(speciesId);
+    return '<div class="picker">' +
+      '<div class="filter-line"><span class="lbl small muted" style="min-width:44px">花种</span><div class="chips">' +
+      model.speciesOrder.map(function (sid) {
+        return '<button class="chip' + (sid === speciesId ? ' on' : '') + '" data-' + prefix + '-species="' + sid + '">' + esc(S(sid).name) + '</button>';
+      }).join('') + '</div></div>' +
+      '<div class="filter-line"><span class="lbl small muted" style="min-width:44px">花色</span><div class="color-chips">' +
+      model.colorsBySpecies.get(speciesId).map(function (c) {
+        var own = (state.owned[c.id] || 0) > 0;
+        return '<button class="cchip' + (c.id === targetId ? ' on' : '') + (own && !opts2.noOwnMark ? ' own' : '') + '" data-' + prefix + '-color="' + c.id + '" title="' + esc(c.full + ' · ' + P.tierName(c.tier) + P.tierLabel(c.tier)) + '">' +
+          sw(c.id, 'sm') + esc(c.label) + '</button>';
+      }).join('') + '</div></div></div>';
+  }
+  function stepsHTML(steps, buys) {
+    var out = '';
+    if (buys && buys.length) {
+      out += '<div class="need-line" style="margin:10px 0 4px">' + buys.map(function (b) {
+        return '<span class="need-item">' + sw(b.id, 'sm') + esc(C(b.id).full) + ' <b>×' + b.count + '</b></span>';
+      }).join('') + '</div>';
+    }
+    if (steps.length) {
+      out += '<ol class="step-list">' + steps.map(function (s, i) {
+        var tag = s.status === 'verified' ? '' : ' <span class="tag warn">待验证</span>';
+        return '<li class="step"><span class="no">' + (i + 1) + '</span><div class="body">' +
+          formulaHTML(s.a, s.b, s.out) +
+          '<div class="meta"><span class="tag">第 ' + s.gen + ' 代</span>' + (s.self ? '<span class="tag">同色自交 · 需 2 株</span>' : '') +
+          '<span>这一对亲本可收 <b>' + s.count + '</b> 株</span>' + tag + (s.note ? '<span>' + esc(s.note) + '</span>' : '') + '</div></div></li>';
+      }).join('') + '</ol>';
+    }
+    return out;
+  }
+  function renderLookup() {
+    var lk = state.lookup, c = C(lk.target), o = opts();
+    var html = '<div class="grid2">' +
+      '<div class="card"><h2>① 选一个目标花色</h2>' + speciesColorPicker('lk', lk.species, lk.target) +
+      '<p class="small muted" style="margin:12px 0 0">带绿色小点的是你已拥有的花色（在图鉴或培育规划里标记）。</p></div>' +
+      '<div class="card" id="lookup-result">' + lookupResultHTML(c, o) + '</div></div>';
+    $('#view-lookup').innerHTML = html;
+  }
+  function lookupResultHTML(c, o) {
+    var recs = allRecipesOf(c.id);
+    var verified = recs.filter(function (r) { return r.status === 'verified'; });
+    var others = recs.filter(function (r) { return r.status !== 'verified'; });
+    var head = '<div class="result-head">' + sw(c.id, 'lg') + '<div><div class="big">' + esc(c.full) + '</div><div class="row" style="gap:6px;margin-top:3px">' +
+      tierBadge(c.tier) + '<span class="tag">' + esc(c.speciesName) + '</span>' + (c.alias ? '<span class="tag">又称 ' + esc(c.alias) + '</span>' : '') + '</div></div></div>';
+    if (c.base) {
+      var succ = successorsOf(c.id);
+      return head + '<div class="note" style="margin-top:12px">这是基础色，不需要培育。来源：' + esc(S(c.species).origin) + '。</div>' +
+        (succ.length ? '<h3 style="margin-top:14px">能配出（做其中一个亲本）</h3><ol class="step-list">' + succ.map(function (r) {
+          return '<li class="step"><div class="body">' + formulaHTML(r.a, r.b, r.out) + '<div class="meta"><span class="tag">' + P.tierName(C(r.out).tier) + P.tierLabel(C(r.out).tier) + '</span>' + (r.status !== 'verified' ? '<span class="tag warn">待验证</span>' : '') + '</div></div></li>';
+        }).join('') + '</ol>' : '');
+    }
+    // 有已证实配方（或打开待验证后有配方）
+    var plan = P.plan(model, c.id, {}, o);
+    if (plan.ok) {
+      var tree = P.getTree(model, c.id, o);
+      var parentsLine = (verified.length ? verified : others).map(function (r) {
+        return pairHTML(r.a, r.b) + (r.a === r.b ? '<span class="tag">自交 · 需 2 株</span>' : '') + (r.status !== 'verified' ? '<span class="tag warn">待验证</span>' : '');
+      }).join(' ');
+      return head +
+        '<div class="note" style="margin-top:12px">亲本：' + parentsLine + '</div>' +
+        '<div class="row" style="margin-top:10px"><span class="tag good">需要 ' + plan.gen + ' 代</span><span class="tag">按「每对亲本独立占 2 株」计算</span><span class="tag">新芽是概率长出，时间看运气</span></div>' +
+        '<h3 style="margin-top:14px">要准备的基础色</h3>' + stepsHTML([], plan.buys) +
+        '<h3 style="margin-top:14px">培育顺序</h3>' + stepsHTML(plan.steps, []) +
+        '<div class="row" style="margin-top:14px"><button class="btn pri" data-lk-plan="' + c.id + '">按我的库存规划 →</button>' +
+        (others.filter(function (r) { return r.status !== 'verified'; }).length && !o.includeUnverified ? '<span class="small muted">另有未采用的待验证配方</span>' : '') + '</div>';
+    }
+    // 不可达：没有可用配方
+    var cand = others.filter(function (r) { return r.status !== 'verified'; });
+    if (cand.length) {
+      return head + '<div class="note warn" style="margin-top:12px">这个花色目前只有<b>待验证</b>配方（' + cand.map(function (r) { return esc(r.note || '待验证'); }).join('；') + '）：</div>' +
+        '<ol class="step-list">' + cand.map(function (r) {
+          return '<li class="step"><div class="body">' + formulaHTML(r.a, r.b, r.out) + '<div class="meta"><span class="tag warn">待验证</span><span>' + esc(r.note || '') + '</span></div></div></li>';
+        }).join('') + '</ol>' +
+        '<div class="row" style="margin-top:12px"><button class="btn" data-lk-enable="1">打开「含待验证配方」并按它计算</button></div>';
+    }
+    return head + '<div class="note info" style="margin-top:12px">社区目前还没有发现这个花色的可靠配方；它确实存在，可能来自星海探索或尚未公开的组合。</div>';
+  }
+  /* ---------- 培育规划 ---------- */
+  function range(a, b) { var out = []; for (var i = a; i <= b; i++) out.push(i); return out; }
+  function firstColorOf(speciesId, preferHybrid) {
+    var list = model.colorsBySpecies.get(speciesId) || [];
+    var pick = preferHybrid ? list.filter(function (c) { return !c.base; })[0] : null;
+    return (pick || list[0]).id;
+  }
+  function invInput() {
+    var inv = {};
+    Object.keys(state.owned).forEach(function (k) { if (state.owned[k] > 0) inv[k] = state.owned[k]; });
+    return inv;
+  }
+  function capHTML(st) {
+    var pct = st.cap > 0 ? Math.min(100, Math.round(st.used / st.cap * 100)) : 0;
+    return '<div class="cap' + (st.reached ? ' full' : '') + '" data-cap-tier="' + st.tier + '">' +
+      '<div class="cap-top">' + tierBadge(st.tier) + '<span>已得</span>' +
+      '<input type="number" min="0" max="99" inputmode="numeric" data-today-tier="' + st.tier + '" value="' + st.used + '" aria-label="今日已得 ' + P.tierName(st.tier) + '数量">' +
+      '<span class="cap-num">/ ' + st.cap + '</span></div>' +
+      '<div class="bar"><i style="width:' + pct + '%"></i></div>' +
+      '<div class="cap-num">' + (st.reached ? '已达上限，今天不再新增' + P.tierName(st.tier) + '色子代' : '今天还能新增 ' + st.left + ' 株') + '</div></div>';
+  }
+  function capsHTML() { return '<div class="caps">' + P.capStatus(state.today).map(capHTML).join('') + '</div>'; }
+
+  function renderPlanner() {
+    var pl = state.planner, o = opts(), inv = invInput();
+    var c = C(pl.target), invSp = ui.plannerSpecies;
+    var html = '<div class="grid2">' +
+      '<div>' +
+        '<div class="card"><h2>① 选目标花色</h2>' + speciesColorPicker('pl', pl.species, pl.target) + '</div>' +
+        '<div class="card"><h2>② 我的库存（可选）</h2>' +
+          '<p class="small muted" style="margin:0 0 8px">告诉工具你手里已经有哪些花，规划时会优先用掉它们。点花色切换数量：没有 → 1 株 → 2 株及以上。和图鉴的「已拥有」是同一份数据。</p>' +
+          '<div class="chips" id="pl-inv-species">' + model.speciesOrder.map(function (sid) {
+            return '<button class="chip' + (sid === invSp ? ' on' : '') + '" data-pl-inv-species="' + sid + '">' + esc(S(sid).name) + '<span class="n">' + ownedCount(sid) + '/' + S(sid).colors.length + '</span></button>';
+          }).join('') + '</div>' +
+          '<div class="inv-chips" style="margin-top:10px">' + model.colorsBySpecies.get(invSp).map(function (x) {
+            var n = state.owned[x.id] || 0;
+            return '<button class="ichip n' + n + '" data-inv="' + x.id + '" title="' + esc(x.full) + '：点击切换持有数量">' + sw(x.id, 'xs') + esc(x.label) + ' <span class="cnt">' + (n >= 2 ? '2+' : n) + '</span></button>';
+          }).join('') + '</div>' +
+          '<div class="row" style="margin-top:10px"><span class="small muted">已标记 ' + Object.keys(inv).length + ' 种花色</span><span class="spacer"></span><button class="btn sm ghost" data-act="inv-clear">清空库存</button></div>' +
+        '</div>' +
+        '<div class="card"><h2>③ 今日已得（可选）</h2>' +
+          '<p class="small muted" style="margin:0 0 8px">记下今天每种品质已经新增了几株，到上限时规划页会提醒。上限口径：' + esc(MECH.caps.basis) + '。</p>' + capsHTML() +
+        '</div>' +
+      '</div>' +
+      '<div class="card" id="planner-result">' + plannerResultHTML(c, inv, o) + '</div>' +
+    '</div>';
+    $('#view-planner').innerHTML = html;
+  }
+
+  function plannerResultHTML(c, inv, o) {
+    var head = '<div class="result-head">' + sw(c.id, 'lg') + '<div><div class="big">' + esc(c.full) + '</div><div class="row" style="gap:6px;margin-top:3px">' +
+      tierBadge(c.tier) + '<span class="tag">' + esc(c.speciesName) + '</span>' + (c.alias ? '<span class="tag">又称 ' + esc(c.alias) + '</span>' : '') + '</div></div>' +
+      '<span class="spacer"></span><button class="btn sm" data-pl-lookup="' + c.id + '">看配方</button></div>';
+    var capNote = (!c.base && state.today[c.tier] >= MECH.caps.value[c.tier])
+      ? '<div class="note warn" style="margin-top:10px">今日' + P.tierName(c.tier) + '色新增已达上限（' + state.today[c.tier] + ' / ' + MECH.caps.value[c.tier] + '）：就算现在配好，今天也收不到新的' + P.tierName(c.tier) + '色子代，可以先准备前面的步骤。</div>' : '';
+    if (c.base) {
+      var succ = successorsOf(c.id);
+      return head + '<div class="note" style="margin-top:12px">这是基础色，可以直接买种子或向朋友要，不需要培育。</div>' +
+        (succ.length ? '<h3 style="margin-top:14px">它做亲本能配出</h3><ol class="step-list">' + succ.map(function (r) {
+          return '<li class="step"><div class="body">' + formulaHTML(r.a, r.b, r.out) + '<div class="meta"><span class="tag">' + P.tierName(C(r.out).tier) + P.tierLabel(C(r.out).tier) + '</span>' + (r.a === r.b ? '<span class="tag">自交 · 需 2 株</span>' : '') + (r.status !== 'verified' ? '<span class="tag warn">待验证</span>' : '') + '</div></div></li>';
+        }).join('') + '</ol>' : '<div class="note" style="margin-top:10px">它目前不是任何已知配方的亲本。</div>') +
+        nowSectionHTML(inv, o);
+    }
+    var res = P.plan(model, c.id, inv, o);
+    var body = '';
+    if (res.ok) {
+      if (res.alreadyOwned) {
+        var redo = P.plan(model, c.id, {}, o);
+        body = '<div class="note" style="margin-top:12px;background:var(--accent-soft);color:var(--accent-deep)">库存里已经有「' + esc(c.full) + '」，目标已达成。下面是从零再养一株的路线，留种或送人时可参考。</div>' +
+          '<h3 style="margin-top:14px">要准备的基础色</h3>' + (redo.buys.length ? stepsHTML([], redo.buys) : '<div class="small muted">不需要额外的基础色。</div>') +
+          '<h3 style="margin-top:14px">培育顺序</h3>' + stepsHTML(redo.steps, []);
+      } else {
+        body = '<div class="row" style="margin-top:10px"><span class="tag good">需要 ' + res.gen + ' 代</span><span class="tag">每对亲本独占 2 株</span><span class="tag">优先用已有库存</span></div>' +
+          '<h3 style="margin-top:14px">要准备的基础色（买种子 / 向朋友要）</h3>' + (res.buys.length ? stepsHTML([], res.buys) : '<div class="small muted">库存已经凑齐，不需要再买。</div>') +
+          '<h3 style="margin-top:14px">培育顺序</h3>' + stepsHTML(res.steps, []) +
+          '<div class="note" style="margin-top:12px">按「每株花只当一次亲本」计算，同一株不会重复算进两对里。新芽是概率长出的：每天给两株亲本都浇水，友邻帮浇概率更高（官方未公布数值）。</div>';
+      }
+    } else {
+      var recs = allRecipesOf(c.id);
+      var unv = recs.filter(function (r) { return r.status !== 'verified'; });
+      if (unv.length && !o.includeUnverified) {
+        body = '<div class="note warn" style="margin-top:12px">「' + esc(c.full) + '」目前只有<b>待验证</b>配方（' + unv.map(function (r) { return esc(C(r.a).full + ' × ' + C(r.b).full + (r.note ? '（' + r.note + '）' : '')); }).join('；') + '），默认不计入规划。</div>' +
+          '<div class="row" style="margin-top:10px"><button class="btn pri" data-lk-enable="1">含待验证配方，按它计算</button></div>';
+      } else {
+        var miss = res.missing.map(function (m) { return '<span class="need-item">' + sw(m.id, 'sm') + esc(C(m.id).full) + ' <b>缺 ' + m.need + ' 株</b></span>'; }).join('');
+        body = '<div class="note warn" style="margin-top:12px">按当前采用的配方表，还算不出「' + esc(c.full) + '」：</div>' +
+          (miss ? '<div class="need-line" style="margin-top:8px">' + miss + '</div>' : '') +
+          '<div class="small muted" style="margin-top:8px">可以先看「配方反查」，或等社区验证新配方后更新数据。</div>';
+      }
+    }
+    return head + capNote + body + nowSectionHTML(inv, o);
+  }
+
+  function nowSectionHTML(inv, o) {
+    var now = P.canBreedNow(model, inv, o);
+    var next = P.nextTargets(model, inv, o);
+    var out = '<div style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px"><h3>现在就能开配</h3>';
+    if (!now.length) {
+      return out + '<div class="small muted">库存里还没凑齐任何一组亲本。在图鉴或上面的「我的库存」里标记已有的花，这里会自动列出现在能配的组合。</div></div>';
+    }
+    out += '<ol class="step-list">' + now.slice(0, 8).map(function (x) {
+      var r = x.recipe;
+      var tags = '<span class="tag">' + P.tierName(C(x.out).tier) + P.tierLabel(C(x.out).tier) + '</span>' + (x.outOwned ? '<span class="tag good">已拥有</span>' : '') + (x.status !== 'verified' ? '<span class="tag warn">待验证</span>' : '');
+      return '<li class="step"><div class="body">' + formulaHTML(r.a, r.b, x.out) + '<div class="meta">' + tags + '</div></div>' +
+        '<button class="btn sm" data-pl-use="' + x.out + '">规划</button></li>';
+    }).join('') + '</ol>';
+    if (now.length > 8) out += '<div class="small muted" style="margin-top:6px">还有 ' + (now.length - 8) + ' 组未列出。</div>';
+    if (next.length) {
+      out += '<div class="small muted" style="margin-top:8px">能直接冲的新花色：' + next.map(function (x) { return esc(C(x.out).full) + '（' + P.tierName(C(x.out).tier) + '）'; }).join('、') + '</div>';
+    }
+    return out + '</div>';
+  }
+
+  /* ---------- 花圃校验 ---------- */
+  function resizeGrid(grid, rows, cols) {
+    var g = defaultGrid(rows, cols);
+    for (var r = 0; r < Math.min(rows, grid.length); r++) for (var c = 0; c < Math.min(cols, grid[r].length); c++) g[r][c] = grid[r][c];
+    return g;
+  }
+  function demoGrid(speciesId, minRows, minCols) {
+    var rows = Math.max(minRows, 6), cols = Math.max(minCols, 8);
+    var g = defaultGrid(rows, cols);
+    var recs = model.recipes.filter(function (r) { return r.species === speciesId && r.status === 'verified'; });
+    var self = recs.filter(function (r) { return r.a === r.b && P.generation(model, r.a, {}) === 0; })[0];
+    var pair = recs.filter(function (r) { return r.a !== r.b && P.generation(model, r.a, {}) === 0 && P.generation(model, r.b, {}) === 0; })[0];
+    if (self) {
+      g[2][1] = self.a; g[2][2] = self.a;
+    } else if (pair) {
+      g[2][1] = pair.a; g[2][2] = pair.b;
+    } else {
+      var list = model.colorsBySpecies.get(speciesId);
+      g[2][1] = list[0].id; g[2][2] = list[0].id;
+    }
+    // 第二组放在右侧，和第一组隔开一列不能长花的地面
+    if (self) { g[2][5] = self.a; g[2][6] = self.a; }
+    else if (pair) { g[2][5] = pair.a; g[2][6] = pair.b; }
+    g[0][0] = 'X'; g[1][0] = 'X'; g[3][0] = 'X'; g[4][0] = 'X';
+    g[0][4] = 'X'; g[1][4] = 'X'; g[3][4] = 'X'; g[4][4] = 'X';
+    g[5][7] = 'X';
+    return g;
+  }
+
+  function renderGarden() {
+    var g = state.garden, o = opts(), res = G.analyze(model, g.grid, o);
+    var hl = ui.highlight;
+    var pal = '<button class="pbtn tool open' + (g.tool === 'open' ? ' on' : '') + '" data-gd-tool="open" title="空地：可以冒出花苞"><span class="ico">空</span>空地</button>' +
+      '<button class="pbtn tool block' + (g.tool === 'block' ? ' on' : '') + '" data-gd-tool="block" title="不能长花的地面：走道、装饰、花盆外"><span class="ico">×</span>不能长</button>' +
+      model.colorsBySpecies.get(g.species).map(function (c) {
+        return '<button class="pbtn' + (g.tool === c.id ? ' on' : '') + '" data-gd-tool="' + c.id + '" title="' + esc(c.full + ' · ' + P.tierName(c.tier) + P.tierLabel(c.tier)) + '">' + sw(c.id) + esc(c.label) + '</button>';
+      }).join('');
+
+    // 格子标记
+    var badSet = {}, linkSet = {}, warnSet = {}, flowerOf = {};
+    res.plants.forEach(function (p) {
+      flowerOf[p.r + ',' + p.c] = p;
+      var partners = {};
+      var hasValid = false, validNoSpace = false;
+      res.pairs.forEach(function (pr) {
+        var touches = (pr.a.r === p.r && pr.a.c === p.c) || (pr.b.r === p.r && pr.b.c === p.c);
+        if (!touches) return;
+        var other = (pr.a.r === p.r && pr.a.c === p.c) ? pr.b : pr.a;
+        if (pr.valid) { hasValid = true; if (!pr.openSpaces.length) validNoSpace = true; }
+        if (other.species === p.species) partners[other.id] = 1;
+      });
+      if (hasValid) linkSet[p.r + ',' + p.c] = 1;
+      if (validNoSpace) badSet[p.r + ',' + p.c] = 1;
+      if (Object.keys(partners).length >= 2) warnSet[p.r + ',' + p.c] = 1;
+    });
+    var hlSet = {};
+    if (hl) hl.cells.forEach(function (rc) { hlSet[rc[0] + ',' + rc[1]] = 1; });
+
+    var cells = '';
+    for (var r = 0; r < g.rows; r++) for (var c = 0; c < g.cols; c++) {
+      var v = g.grid[r][c], k = r + ',' + c, cls = 'cell', inner = '', title = '第 ' + (r + 1) + ' 行第 ' + (c + 1) + ' 列：';
+      if (v === null) {
+        cls += ' open';
+        var h = res.heat[r][c];
+        title += '空地' + (h ? '，有 ' + h + ' 对配对够得着' : '');
+        if (g.showHeat && h > 0) inner = '<span class="heat' + (h >= 2 ? ' hi' : '') + '" title="有 ' + h + ' 对有效配对可以长到这里">' + h + '</span>';
+      } else if (v === G.BLOCK) {
+        cls += ' block'; title += '不能长花的地面';
+      } else if (C(v)) {
+        cls += ' flower';
+        if (linkSet[k]) cls += ' link';
+        if (warnSet[k]) cls += ' warncell';
+        if (badSet[k]) cls += ' badcell';
+        title += C(v).full + '（' + P.tierName(C(v).tier) + P.tierLabel(C(v).tier) + '）';
+        inner = sw(v) + '<span class="clabel">' + esc(C(v).label) + '</span>';
+      }
+      if (hlSet[k]) cls += ' hl';
+      cells += '<button type="button" class="' + cls + '" data-r="' + r + '" data-c="' + c + '" title="' + esc(title) + '" aria-label="' + esc(title) + '">' + inner + '</button>';
+    }
+
+    var st = res.stats;
+    var issuesHTML = '';
+    if (res.issues.length) {
+      issuesHTML = res.issues.map(function (it, i) {
+        var dot = it.code === 'no-recipe' ? 'i' : (it.code === 'no-space' ? '!' : '?');
+        return '<div class="issue ' + it.level + (hl && hl.idx === i ? ' hl' : '') + '" data-issue-idx="' + i + '" title="点一下在棋盘上标出位置"><span class="dot"></span><span>' + esc(it.text) + '</span></div>';
+      }).join('');
+    } else if (st.plants === 0) {
+      issuesHTML = '<div class="issue info"><span class="dot"></span><span>棋盘还是空的。选一个花色当画笔，在格子上点一下放一株花（鼠标可以按住拖动连放）；再点同一格可以清掉它。</span></div>';
+    } else {
+      issuesHTML = '<div class="issue good"><span class="dot"></span><span>没有发现问题：现有 ' + st.validPairs + ' 对有效配对' + (st.growablePairs ? '，周围都有地方冒新芽。' : '。') + '</span></div>';
+    }
+
+    var html = '<div class="card">' +
+      '<div class="tools">' +
+        '<div class="tool-line"><span class="lbl">花种</span><select id="gd-species" aria-label="选择花种">' + model.speciesOrder.map(function (sid) { return '<option value="' + sid + '"' + (sid === g.species ? ' selected' : '') + '>' + esc(S(sid).name) + '</option>'; }).join('') + '</select>' +
+        '<span class="spacer"></span>' +
+        '<span class="small muted">棋盘</span><select id="gd-rows" aria-label="行数">' + range(3, 12).map(function (n) { return '<option value="' + n + '"' + (n === g.rows ? ' selected' : '') + '>' + n + ' 行</option>'; }).join('') + '</select>' +
+        '<span class="small muted">×</span><select id="gd-cols" aria-label="列数">' + range(3, 14).map(function (n) { return '<option value="' + n + '"' + (n === g.cols ? ' selected' : '') + '>' + n + ' 列</option>'; }).join('') + '</select></div>' +
+        '<div class="tool-line"><span class="lbl">画笔</span><div class="pal">' + pal + '</div></div>' +
+        '<div class="tool-line"><span class="lbl">工具</span>' +
+          '<button class="btn sm' + (g.showHeat ? ' on' : '') + '" data-act="gd-heat" title="在空地上显示有几对有效配对能长到这里">新芽落点热力</button>' +
+          '<button class="btn sm" data-act="gd-demo">放个示例</button>' +
+          '<button class="btn sm" data-act="gd-clear">清空棋盘</button>' +
+          '<span class="spacer"></span><span class="small muted">鼠标可按住拖动连放 · 同格再点一次清除</span></div>' +
+      '</div>' +
+      '<div class="garden-wrap">' +
+        '<div><div class="board-scroll"><div class="board" id="gd-board" style="grid-template-columns:repeat(' + g.cols + ',var(--cs,46px))">' + cells + '</div></div>' +
+          '<div class="g-legend"><span><i class="cell open" style="width:12px;height:12px;display:inline-grid;position:static;border-radius:4px"></i>空地</span>' +
+          '<span><i style="background:repeating-linear-gradient(45deg,#ddd6c8 0 3px,#cfc8b8 3px 6px)"></i>不能长花</span>' +
+          '<span><i style="background:#e7f0e9;border-color:#8fb59c"></i>有效配对里的花</span>' +
+          '<span><i style="background:#fff;border-color:var(--warn);box-shadow:0 0 0 1px var(--warn) inset"></i>串色风险 / 没空位</span>' +
+          '<span>左上数字 = 有几对有效配对能长到这片空地</span></div></div>' +
+        '<div>' +
+          '<div class="stat-grid">' +
+            '<div class="stat"><b>' + st.validPairs + ' / ' + st.pairs + '</b><span>有效配对 / 相邻同种配对</span></div>' +
+            '<div class="stat' + (st.growablePairs < st.validPairs ? ' warn' : '') + '"><b>' + st.growablePairs + '</b><span>周围有空位、能冒新芽的配对</span></div>' +
+            '<div class="stat' + (st.noSpacePairs ? ' bad' : '') + '"><b>' + st.noSpacePairs + '</b><span>有效但被围死（没空位）</span></div>' +
+            '<div class="stat' + (st.ambiguousPlants ? ' warn' : '') + '"><b>' + st.ambiguousPlants + '</b><span>一株挨着多种花色（串色风险）</span></div>' +
+          '</div>' +
+          '<div class="small muted" style="margin-bottom:8px">' + (st.validPairs > 0 ? '' : '') + '</div>' +
+          issuesHTML +
+          '<div class="note" style="margin-top:10px">判定口径：同种花在周围八格（横、竖、斜）内相邻就算配对；新芽长在任一亲本周围八格内可长花的空地上。不同花种挨着不会配对，也不算问题。</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+    $('#view-garden').innerHTML = html;
+    bindBoard();
+  }
+
+  /* ---------- 棋盘交互 ---------- */
+  var painting = false, paintPointer = null, lastPainted = '';
+  function toolValue() { return state.garden.tool; }
+  function paintCell(r, c) {
+    var g = state.garden, k = r + ',' + c;
+    if (k === lastPainted) return;
+    lastPainted = k;
+    var tool = toolValue();
+    if (tool === 'open') g.grid[r][c] = null;
+    else if (tool === 'block') g.grid[r][c] = G.BLOCK;
+    else if (C(tool)) g.grid[r][c] = (g.grid[r][c] === tool) ? null : tool;
+    ui.highlight = null;
+    renderGarden();
+    save();
+  }
+  function cellFromEvent(e) {
+    var el = (e.target && e.target.closest) ? e.target.closest('.cell') : null;
+    if (el && el.dataset && el.dataset.r !== undefined) return el;
+    var under = document.elementFromPoint(e.clientX, e.clientY);
+    return (under && under.closest) ? under.closest('.cell') : null;
+  }
+  function bindBoard() {
+    var board = $('#gd-board');
+    if (!board) return;
+    board.addEventListener('pointerdown', function (e) {
+      if (e.button && e.button !== 0) return;
+      var cell = cellFromEvent(e);
+      if (!cell) return;
+      e.preventDefault();
+      painting = true; paintPointer = e.pointerId; lastPainted = '';
+      paintCell(Number(cell.dataset.r), Number(cell.dataset.c));
+    });
+    board.addEventListener('pointermove', function (e) {
+      if (!painting || e.pointerId !== paintPointer) return;
+      if (e.pointerType === 'touch') return;
+      var cell = cellFromEvent(e);
+      if (!cell) return;
+      e.preventDefault();
+      paintCell(Number(cell.dataset.r), Number(cell.dataset.c));
+    });
+  }
+  function stopPaint(e) { if (paintPointer === null || e.pointerId === paintPointer) { painting = false; paintPointer = null; lastPainted = ''; } }
+  window.addEventListener('pointerup', stopPaint);
+  window.addEventListener('pointercancel', stopPaint);
+
+  /* ---------- 说明 ---------- */
+  function renderAbout() {
+    var caps = MECH.caps, tiers = MECH.tiers;
+    var html = '<div class="grid2">' +
+      '<div class="card"><h2>怎么用</h2><ol class="src-list" style="margin:0;padding-left:20px;line-height:1.75">' +
+        '<li><b>图鉴</b>：按花种、品质筛选全部 93 个花色，搜索支持别名（如 香槟、松叶牡丹、孤挺花）。点卡片上的数量按钮标记你已拥有的花（未拥有 → 1 株 → 2 株及以上），自动记在本机浏览器里。</li>' +
+        '<li><b>配方反查</b>：选一个想要的花色，看它的亲本、需要的基础色和培育顺序。</li>' +
+        '<li><b>培育规划</b>：填好库存后选目标，工具会优先用掉你已有的花，列出还要买哪些基础色、按什么顺序配。同一株花只会被算作一对亲本的成员，不会重复使用。</li>' +
+        '<li><b>花圃校验</b>：把花圃按格子摆出来，自动找出有效配对、被围死没空位、串色风险，并标出哪些空地能冒新芽。</li>' +
+      '</ol></div>' +
+      '<div class="card"><h2>数据与口径</h2>' +
+        '<p class="small muted" style="margin:0 0 8px">数据版本 ' + esc(MECH.dataVersion) + '，更新于 ' + esc(MECH.updated) + '。当前收录 ' + model.species.size + ' 个花种、' + model.colors.size + ' 个花色（' + (function () { var n = 0; model.colors.forEach(function (c) { if (c.base) n++; }); return n; })() + ' 个基础色 + ' + (model.colors.size - (function () { var n = 0; model.colors.forEach(function (c) { if (c.base) n++; }); return n; })()) + ' 个杂交色）。</p>' +
+        '<p class="small muted" style="margin:0 0 8px">品质：' + tiers.map(function (t) { return tierBadge(t.id) + ' ' + esc(t.name); }).join(' · ') + '。杂交子代的品质恒为更稀有的那个亲本 +1 级；同一子代可能有多种写法，只采用可信度最高的一条。</p>' +
+        '<div class="note warn" style="margin:8px 0">采集退化：' + esc(MECH.degradation.note) + '</div>' +
+        '<p class="small muted" style="margin:8px 0">每日新增上限：白 ' + caps.value[0] + ' / 蓝 ' + caps.value[1] + ' / 紫 ' + caps.value[2] + ' / 金 ' + caps.value[3] + '。依据：' + esc(caps.basis) + '。' + esc(caps.biligame) + '。</p>' +
+      '</div>' +
+    '</div>' +
+    '<div class="card" style="margin-top:14px"><h2>杂交规则速查</h2><ul class="rules-list">' + MECH.rules.map(function (r) { return '<li><b>' + esc(r.t) + '</b><p>' + esc(r.d) + '</p></li>'; }).join('') + '</ul></div>' +
+    '<div class="card" style="margin-top:14px"><h2>社区说法不一致的地方，我们怎么处理</h2>' +
+      '<div class="note info" style="margin-bottom:8px"><b>矮牵牛的 3 个杂交色</b>（朝颜、浅紫、浅蓝）：只在一个来源找到候选配方（白+红、粉×粉、朝颜+浅紫），未在 Biligame 或社区实测里确认。它们在图鉴里照常显示并标「待验证」，但默认不参与培育规划和花圃校验；打开右上角「含待验证配方」后才会计入。</div>' +
+      '<div class="note info" style="margin-bottom:8px"><b>每日品质上限</b>：Biligame 只明确写了蓝色 10 朵、紫金「推测不超过 10」；社区实测给出 白 10 / 蓝 10 / 紫 8 / 金 6。工具默认用后者并标注「社区实测」，数字可以在培育规划里改记你自己的今日已得。</div>' +
+      '<div class="note info"><b>花色名称</b>：以 Biligame 为准；与社区或旧译不同的地方把另一种写法收作别名，搜索时两种都能命中。</div>' +
+    '</div>' +
+    '<div class="card" style="margin-top:14px"><h2>数据来源</h2><ul class="src-list">' + MECH.sources.map(function (s) {
+      return '<li><a href="' + esc(s.url) + '" target="_blank" rel="noopener noreferrer">' + esc(s.name) + '</a> <span class="muted">— ' + esc(s.note) + '</span></li>';
+    }).join('') + '</ul>' +
+      '<p class="small muted" style="margin:10px 0 0">本工具的配方与时点数据整理自以上公开资料，<b>不保证与游戏当前版本完全一致，请以游戏内为准</b>。色块为界面示意色，不是游戏原图。官方只说明「访客浇水会提高概率」，没有公布具体数值，所以工具不展示任何成功率数字。</p>' +
+    '</div>' +
+    '<div class="card" style="margin-top:14px"><h2>进度保存与隐私</h2>' +
+      '<p class="small muted" style="margin:0 0 8px">已拥有的花色、今日已得数量、花圃棋盘和筛选条件都保存在当前浏览器的 localStorage 里（键名 xbgd-garden-v1），不会上传到任何服务器。换设备或浏览器不会自动同步。</p>' +
+      '<div class="row"><span class="small muted">清空本机保存的全部进度：</span><button class="btn sm" data-act="reset-all">重置全部数据</button></div>' +
+    '</div>' +
+    '<div class="card" style="margin-top:14px"><h2>开源与许可</h2>' +
+      '<p class="small muted" style="margin:0 0 6px">纯静态页面，没有构建步骤和后端，可以直接双击 index.html 使用，也可以放到 GitHub Pages 等静态托管。界面里的花名、色块和规则文案为本项目整理编写；机制与配方数据整理自公开社区资料（见上），数据与文案采用 CC BY-NC-SA 4.0，代码采用 MIT。</p>' +
+      '<p class="small muted" style="margin:0">' + esc(MECH.disclaimer) + '</p>' +
+    '</div>';
+    $('#view-about').innerHTML = html;
+  }
+
+  /* ---------- 事件委托 ---------- */
+  function goPlanner(id) {
+    if (!C(id)) return;
+    state.planner.target = id; state.planner.species = C(id).species; ui.plannerSpecies = C(id).species;
+    setTab('planner');
+  }
+  function goLookup(id) {
+    if (!C(id)) return;
+    state.lookup.target = id; state.lookup.species = C(id).species;
+    setTab('lookup');
+  }
+  function refreshCapsUI() {
+    var caps = P.capStatus(state.today);
+    caps.forEach(function (st) {
+      var el = $('.cap[data-cap-tier="' + st.tier + '"]');
+      if (!el) return;
+      el.classList.toggle('full', st.reached);
+      var bar = $('.bar i', el); if (bar) bar.style.width = Math.min(100, Math.round(st.used / st.cap * 100)) + '%';
+      var num = $all('.cap-num', el)[1];
+      if (num) num.textContent = st.reached ? '已达上限，今天不再新增' + P.tierName(st.tier) + '色子代' : '今天还能新增 ' + st.left + ' 株';
+    });
+    // 右侧结果里的上限提示只在切换时重建，避免输入时丢失焦点
+  }
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest ? e.target : e.target.parentElement;
+    if (!t || !t.closest) return;
+    var el;
+    if ((el = t.closest('[data-tab]'))) { setTab(el.dataset.tab); return; }
+
+    // 图鉴
+    if ((el = t.closest('[data-act="own"]'))) {
+      e.stopPropagation();
+      cycleOwn(el.dataset.id); renderAtlas(); save(); return;
+    }
+    if ((el = t.closest('[data-go-plan]'))) { e.stopPropagation(); goPlanner(el.dataset.goPlan); return; }
+    if ((el = t.closest('[data-go-lookup]'))) { e.stopPropagation(); goLookup(el.dataset.goLookup); return; }
+    if ((el = t.closest('[data-atlas-species]'))) { state.atlas.species = el.dataset.atlasSpecies; renderAtlas(); save(); return; }
+    if ((el = t.closest('[data-atlas-tier]'))) { state.atlas.tier = el.dataset.atlasTier; renderAtlas(); save(); return; }
+    if ((el = t.closest('[data-act="atlas-missing"]'))) { state.atlas.missing = !state.atlas.missing; renderAtlas(); save(); return; }
+    if ((el = t.closest('[data-card]'))) { goLookup(el.dataset.card); return; }
+
+    // 反查
+    if ((el = t.closest('[data-lk-species]'))) { var sid = el.dataset.lkSpecies; state.lookup.species = sid; state.lookup.target = firstColorOf(sid, true); renderLookup(); save(); return; }
+    if ((el = t.closest('[data-lk-color]'))) { state.lookup.target = el.dataset.lkColor; renderLookup(); save(); return; }
+    if ((el = t.closest('[data-lk-plan]'))) { goPlanner(el.dataset.lkPlan); return; }
+    if ((el = t.closest('[data-lk-enable]'))) {
+      state.includeUnverified = true; render(); save(); return;
+    }
+
+    // 规划
+    if ((el = t.closest('[data-pl-species]'))) { var ps = el.dataset.plSpecies; state.planner.species = ps; state.planner.target = firstColorOf(ps, true); renderPlanner(); save(); return; }
+    if ((el = t.closest('[data-pl-color]'))) { state.planner.target = el.dataset.plColor; renderPlanner(); save(); return; }
+    if ((el = t.closest('[data-pl-inv-species]'))) { ui.plannerSpecies = el.dataset.plInvSpecies; renderPlanner(); return; }
+    if ((el = t.closest('[data-inv]'))) {
+      var iid = el.dataset.inv;
+      cycleOwn(iid);
+      // 只重绘库存区域与右侧结果，避免整页滚动跳动
+      renderPlanner(); save(); return;
+    }
+    if ((el = t.closest('[data-act="inv-clear"]'))) {
+      if (!Object.keys(state.owned).length) return;
+      if (window.confirm('确定清空已标记的库存（' + Object.keys(state.owned).length + ' 种花色）吗？图鉴里的已拥有标记也会一起清空。')) {
+        state.owned = {}; renderPlanner(); save();
+      }
+      return;
+    }
+    if ((el = t.closest('[data-pl-use]'))) { goPlanner(el.dataset.plUse); return; }
+    if ((el = t.closest('[data-pl-lookup]'))) { goLookup(el.dataset.plLookup); return; }
+
+    // 棋盘
+    if ((el = t.closest('[data-gd-tool]'))) {
+      var tv = el.dataset.gdTool; state.garden.tool = tv;
+      if (C(tv)) state.garden.species = C(tv).species;
+      renderGarden(); save(); return;
+    }
+    if ((el = t.closest('[data-act="gd-heat"]'))) { state.garden.showHeat = !state.garden.showHeat; renderGarden(); save(); return; }
+    if ((el = t.closest('[data-act="gd-demo"]'))) {
+      var g0 = state.garden;
+      g0.grid = demoGrid(g0.species, g0.rows, g0.cols);
+      g0.rows = g0.grid.length; g0.cols = g0.grid[0].length;
+      ui.highlight = null; renderGarden(); save(); return;
+    }
+    if ((el = t.closest('[data-act="gd-clear"]'))) {
+      var hasAny = state.garden.grid.some(function (row) { return row.some(function (v) { return v !== null; }); });
+      if (!hasAny) return;
+      if (window.confirm('确定清空花圃棋盘吗？')) {
+        state.garden.grid = defaultGrid(state.garden.rows, state.garden.cols);
+        ui.highlight = null; renderGarden(); save();
+      }
+      return;
+    }
+    if ((el = t.closest('[data-issue-idx]'))) {
+      var idx = Number(el.dataset.issueIdx);
+      var view = G.analyze(model, state.garden.grid, opts());
+      var issue = view.issues[idx]; if (!issue) return;
+      if (ui.highlightTimer) clearTimeout(ui.highlightTimer);
+      ui.highlight = { idx: idx, cells: issue.cells, level: issue.level };
+      renderGarden(); save();
+      var first = document.querySelector('.cell.hl');
+      if (first && first.scrollIntoView) first.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      ui.highlightTimer = setTimeout(function () {
+        ui.highlight = null; ui.highlightTimer = null;
+        if (state.tab === 'garden') renderGarden();
+      }, 4000);
+      return;
+    }
+
+    if ((el = t.closest('[data-act="reset-all"]'))) {
+      if (window.confirm('确定重置全部本机数据吗？已拥有的花、今日已得、花圃棋盘和筛选条件都会恢复初始状态。')) {
+        try { localStorage.removeItem(STORE); } catch (err) { /* ignore */ }
+        state = defaultState();
+        ui.plannerSpecies = state.planner.species; ui.highlight = null;
+        render(); save();
+      }
+      return;
+    }
+  });
+
+  document.addEventListener('input', function (e) {
+    var t = e.target;
+    if (!t || !t.dataset) return;
+    if (t.id === 'atlas-q') { state.atlas.q = t.value; renderAtlasList(); save(); return; }
+    if (t.dataset.todayTier !== undefined) {
+      var tier = Number(t.dataset.todayTier);
+      var v = Math.max(0, Math.min(99, parseInt(t.value, 10) || 0));
+      state.today[tier] = v; refreshCapsUI(); save(); return;
+    }
+  });
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t || !t.dataset) return;
+    if (t.id === 'incUnv') { state.includeUnverified = !!t.checked; render(); save(); return; }
+    if (t.dataset.todayTier !== undefined) {
+      var tier = Number(t.dataset.todayTier);
+      state.today[tier] = Math.max(0, Math.min(99, parseInt(t.value, 10) || 0));
+      if (state.tab === 'planner') renderPlanner(); save(); return;
+    }
+    if (t.id === 'gd-species') {
+      var sid = t.value; state.garden.species = sid;
+      if (!C(state.garden.tool) || C(state.garden.tool).species !== sid) state.garden.tool = firstColorOf(sid, false);
+      renderGarden(); save(); return;
+    }
+    if (t.id === 'gd-rows' || t.id === 'gd-cols') {
+      var g = state.garden;
+      var rows = t.id === 'gd-rows' ? Number(t.value) : g.rows;
+      var cols = t.id === 'gd-cols' ? Number(t.value) : g.cols;
+      g.grid = resizeGrid(g.grid, rows, cols); g.rows = rows; g.cols = cols;
+      ui.highlight = null; renderGarden(); save(); return;
+    }
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var t = e.target;
+    if (t && t.dataset && t.dataset.card) { e.preventDefault(); goLookup(t.dataset.card); }
+  });
+  window.addEventListener('hashchange', function () {
+    var h = (location.hash || '').replace('#', '');
+    if (TABS.indexOf(h) >= 0 && h !== state.tab) setTab(h);
+  });
+
+  /* ---------- 启动 ---------- */
+  window.addEventListener('beforeunload', function () {
+    try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) { /* ignore */ }
+  });
+  var verEl = $('#ver');
+  if (verEl) verEl.textContent = '数据 v' + MECH.dataVersion;
+  var hashTab = (location.hash || '').replace('#', '');
+  if (TABS.indexOf(hashTab) >= 0) state.tab = hashTab;
+  render();
+})();

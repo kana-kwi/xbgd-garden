@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>星布谷地 · 花圃 — 鲜花杂交图鉴与培育规划</title>
+<meta name="description" content="《星布谷地》鲜花杂交工具：14 花种 93 花色图鉴、配方反查、按库存生成培育步骤、花圃布局校验。非官方玩家工具。">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="brand">
+      <h1>星布谷地 · 花圃</h1>
+      <p>鲜花杂交图鉴 · 配方反查 · 培育规划 · 花圃校验</p>
+    </div>
+    <div class="top-right">
+      <label class="switch" title="矮牵牛候选配方与「绯粉×绯粉」备选配方默认不参与计算">
+        <input type="checkbox" id="incUnv"> 含待验证配方
+      </label>
+      <span class="ver" id="ver"></span>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs" role="tablist">
+    <button class="tab" data-tab="atlas" role="tab">图鉴</button>
+    <button class="tab" data-tab="lookup" role="tab">配方反查</button>
+    <button class="tab" data-tab="planner" role="tab">培育规划</button>
+    <button class="tab" data-tab="garden" role="tab">花圃校验</button>
+    <button class="tab" data-tab="about" role="tab">说明</button>
+  </nav>
+
+  <main>
+    <section id="view-atlas" class="view" hidden></section>
+    <section id="view-lookup" class="view" hidden></section>
+    <section id="view-planner" class="view" hidden></section>
+    <section id="view-garden" class="view" hidden></section>
+    <section id="view-about" class="view" hidden></section>
+  </main>
+
+  <footer>
+    <div>非官方玩家工具，与米哈游 / HoYoverse 无关。《星布谷地》及相关名称、图片、文字著作权归官方所有。</div>
+    <div>数据来源：Biligame Wiki「杂交」「杂交图谱」· kazari-qwp 社区实测 · 以游戏内为准</div>
+  </footer>
+</div>
+<script src="data/flowers.js"></script>
+<script src="data/recipes.js"></script>
+<script src="data/mechanics.js"></script>
+<script src="js/planner.js"></script>
+<script src="js/layout.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
