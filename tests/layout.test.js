@@ -82,3 +82,39 @@ test('待验证配方默认不参与校验，打开开关后参与', () => {
   expect(G.analyze(model, grid, {}).stats.validPairs).toBe(0);
   expect(G.analyze(model, grid, { includeUnverified: true }).stats.validPairs).toBe(1);
 });
+
+test('本盘能配出：有效配对按子代花色归并', () => {
+  const grid = [
+    [null, null, null, null, null, null, null],
+    [null, 'lily-C', 'lily-C', 'X', 'lily-C', 'lily-C', null],
+    [null, null, null, null, null, null, null]
+  ];
+  const res = G.analyze(model, grid, {});
+  expect(res.outputs.map((o) => o.id)).toEqual(['lily-V']);
+  expect(res.outputs[0].pairs.length).toBe(2);
+  expect(res.outputs[0].canGrow).toBe(2);
+  expect(res.stats.outputs).toBe(1);
+});
+
+test('本盘能配出：待验证配方默认不计入，打开开关后计入', () => {
+  const grid = [
+    [null, null, null, null],
+    [null, 'petunia-W', 'petunia-R', null],
+    [null, null, null, null]
+  ];
+  expect(G.analyze(model, grid, {}).outputs).toEqual([]);
+  const res = G.analyze(model, grid, { includeUnverified: true });
+  expect(res.outputs.map((o) => o.id)).toEqual(['petunia-M']);
+});
+
+test('本盘能配出：被围死的有效配对仍列出，但 canGrow 为 0', () => {
+  const grid = [
+    ['X', 'X', 'X', 'X'],
+    ['X', 'lily-C', 'lily-C', 'X'],
+    ['X', 'X', 'X', 'X']
+  ];
+  const res = G.analyze(model, grid, {});
+  expect(res.outputs.length).toBe(1);
+  expect(res.outputs[0].canGrow).toBe(0);
+  expect(res.outputs[0].pairs.length).toBe(1);
+});

@@ -1,16 +1,28 @@
 /* 星布谷地 · 花圃 — 核心逻辑（纯函数，浏览器与 bun test 共用）
- * 不依赖 DOM。数据来自 globalThis.XBGD_SPECIES / XBGD_RECIPES / XBGD_MECHANICS。
+ * 不依赖 DOM。数据来自 globalThis.XBGD_SPECIES / XBGD_RECIPES / XBGD_MECHANICS / XBGD_PINYIN。
  */
 (function (root, factory) {
-  var api = factory(root.XBGD_SPECIES || [], root.XBGD_RECIPES || [], root.XBGD_MECHANICS || {});
+  var api = factory(root.XBGD_SPECIES || [], root.XBGD_RECIPES || [], root.XBGD_MECHANICS || {}, root.XBGD_PINYIN || {});
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.XBGDPlanner = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (SPECIES, RECIPES, MECH) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (SPECIES, RECIPES, MECH, PINYIN) {
   'use strict';
 
   var TIER_NAME = ['白', '蓝', '紫', '金'];
   var TIER_LABEL = ['普通', '优质', '珍稀', '特等'];
   var STATUS_RANK = { verified: 0, alt: 1, candidate: 2 };
+
+  // 汉字 → 拼音（不带声调）；表里没有的字忽略
+  function pyOf(text) {
+    var out = '';
+    String(text || '').split('').forEach(function (ch) { if (PINYIN[ch]) out += PINYIN[ch]; });
+    return out;
+  }
+  function pyInitials(text) {
+    var out = '';
+    String(text || '').split('').forEach(function (ch) { if (PINYIN[ch]) out += PINYIN[ch].charAt(0); });
+    return out;
+  }
 
   function pairKey(a, b) { return a < b ? a + '|' + b : b + '|' + a; }
 
@@ -42,6 +54,10 @@
           alias: row[6] || '',
           base: row[3] === 0
         };
+        // 拼音检索字段：全名/别名的连写拼音、首字母，以及花种名的拼音
+        c.py = (pyOf(c.full) + ' ' + pyOf(c.alias)).trim();
+        c.pyi = (pyInitials(c.full) + ' ' + pyInitials(c.alias)).trim();
+        c.speciesPy = pyOf(sp.name) + ' ' + pyInitials(sp.name);
         model.colors.set(c.id, c);
         list.push(c);
       });
@@ -152,9 +168,9 @@
     return { id: targetId, ok: ok, nodes: nodes, steps: steps, bases: baseList };
   }
 
-  // 培育规划：给定库存（fullId -> 0/1/2，2 表示 2 株及以上），算出买什么、按什么顺序培育
-  // 每株花只能占一个“亲本位”：同一花色若出现在两对不同的亲本里，需要两株（池子会被占用）。
-  function plan(model, targetId, invIn, opts) {
+  // 规划用的“共享库存池”：库存只在这里被占用和补充，
+  // 每株花只能占一个亲本位（占用后不再可用于另一对）。
+  function createEngine(model, invIn, opts) {
     var pool = {};
     Object.keys(invIn || {}).forEach(function (k) { pool[k] = Number(invIn[k]) || 0; });
     var steps = new Map();
@@ -198,23 +214,111 @@
       return true;
     }
 
-    var ok = supply(targetId, 1);
-    var stepList = Array.from(steps.values()).sort(function (x, y) {
+    return { pool: pool, steps: steps, buys: buys, missing: missing, supply: supply };
+  }
+
+  function sortedSteps(model, stepsMap) {
+    return Array.from(stepsMap.values()).sort(function (x, y) {
       return x.gen - y.gen || model.colors.get(x.out).tier - model.colors.get(y.out).tier;
     });
+  }
+  function sortedBuys(model, buysMap) {
     var buyList = [];
-    buys.forEach(function (count, id) { buyList.push({ id: id, count: count }); });
+    buysMap.forEach(function (count, id) { buyList.push({ id: id, count: count }); });
     buyList.sort(function (x, y) {
       var cx = model.colors.get(x.id), cy = model.colors.get(y.id);
       return cx.species.localeCompare(cy.species) || cx.tier - cy.tier;
     });
+    return buyList;
+  }
+  function sortedMissing(missingMap) {
     var missingList = [];
-    missing.forEach(function (need, id) { missingList.push({ id: id, need: need }); });
+    missingMap.forEach(function (need, id) { missingList.push({ id: id, need: need }); });
+    return missingList;
+  }
+
+  // 培育规划：给定库存（fullId -> 0/1/2，2 表示 2 株及以上），算出买什么、按什么顺序培育
+  // 每株花只能占一个“亲本位”：同一花色若出现在两对不同的亲本里，需要两株（池子会被占用）。
+  function plan(model, targetId, invIn, opts) {
+    var eng = createEngine(model, invIn, opts);
+    var ok = eng.supply(targetId, 1);
     return {
-      target: targetId, ok: ok, steps: stepList, buys: buyList, missing: missingList,
+      target: targetId, ok: ok, steps: sortedSteps(model, eng.steps), buys: sortedBuys(model, eng.buys),
+      missing: sortedMissing(eng.missing),
       alreadyOwned: (Number(invIn && invIn[targetId]) || 0) > 0,
       gen: ok ? generation(model, targetId, opts) : -1
     };
+  }
+
+  // 多目标规划：所有目标共用同一份库存池，同一株花不会被两个目标重复占用。
+  // 目标本身也会被当作“要留下的花”：如果它作为另一个目标的亲本被用掉，会再补一株。
+  function planMulti(model, targetIds, invIn, opts) {
+    var eng = createEngine(model, invIn, opts);
+    var seen = new Set();
+    var targets = [];
+    (targetIds || []).forEach(function (id) {
+      if (seen.has(id) || !model.colors.has(id)) return;
+      seen.add(id);
+      targets.push({
+        id: id, ok: eng.supply(id, 1),
+        alreadyOwned: (Number(invIn && invIn[id]) || 0) > 0,
+        gen: 0
+      });
+    });
+    // 补一遍：目标花色若刚才被当作别的目标的亲本用掉，再备一株留下
+    targets.forEach(function (t) { if (t.ok) t.ok = eng.supply(t.id, 1); });
+    targets.forEach(function (t) { t.gen = t.ok ? generation(model, t.id, opts) : -1; });
+    return {
+      ok: targets.length > 0 && targets.every(function (t) { return t.ok; }),
+      partial: targets.some(function (t) { return t.ok; }),
+      targets: targets, steps: sortedSteps(model, eng.steps), buys: sortedBuys(model, eng.buys),
+      missing: sortedMissing(eng.missing)
+    };
+  }
+
+  // 结合每日品质上限，估算每一步“最早第几天能收完”（第 1 天 = 今天）。
+  // steps 需按培育顺序排列（gen 升序；亲本步骤一定排在子代之前）；today 同 capStatus 入参。
+  // 口径：当天还没用完的品质名额可以马上用；同一天多对亲本争同一品质名额时按步骤顺序先到先得。
+  // 返回 { days: [与 steps 对齐的最早天数], totalDays }
+  function schedule(model, steps, today, capsOverride) {
+    var caps = capsOverride || (MECH && MECH.caps && MECH.caps.value) || { 0: 10, 1: 10, 2: 8, 3: 6 };
+    var used = { 1: {} };
+    [0, 1, 2, 3].forEach(function (t) { used[1][t] = Math.max(0, Number(today && today[t]) || 0); });
+    function usedOn(day, tier) { if (!used[day]) used[day] = {}; return used[day][tier] || 0; }
+    var finish = new Map();
+    var days = [];
+    var total = 0;
+    (steps || []).forEach(function (st) {
+      var start = 1;
+      if (finish.has(st.a)) start = Math.max(start, finish.get(st.a));
+      if (finish.has(st.b)) start = Math.max(start, finish.get(st.b));
+      var color = model.colors.get(st.out);
+      var tier = color ? color.tier : 0;
+      var cap = Number(caps[tier]) || 0;
+      var need = Math.max(1, Number(st.count) || 1);
+      var day = start;
+      while (day < 400) {
+        var avail = Math.max(0, cap - usedOn(day, tier));
+        if (avail > 0) {
+          var take = Math.min(avail, need);
+          used[day][tier] = usedOn(day, tier) + take;
+          need -= take;
+          if (need <= 0) break;
+        }
+        day++;
+      }
+      finish.set(st.out, day);
+      days.push(day);
+      if (day > total) total = day;
+    });
+    return { days: days, totalDays: total };
+  }
+
+  // 采摘退化次数：蓝 7 / 紫 6 / 金 5；基础色返回 0
+  function degradationTimes(tier) {
+    var d = MECH && MECH.degradation;
+    var n = d ? Number(d[tier]) : 0;
+    return n > 0 ? n : 0;
   }
 
   // 当前库存能直接开配的配方（父母都齐，自交需 2 株）
@@ -264,14 +368,19 @@
   function tierName(t) { return TIER_NAME[t] || '?'; }
   function tierLabel(t) { return TIER_LABEL[t] || ''; }
 
-  // 搜索：按名称/别名/拼音首字母不处理；简单包含匹配
+  // 一个花色用于搜索的全部文本：名称、花种、短标签、别名、拼音（连写 + 首字母）
+  function searchText(c) {
+    return (c.full + ' ' + c.speciesName + ' ' + c.label + ' ' + (c.alias || '') + ' ' +
+      (c.py || '') + ' ' + (c.pyi || '') + ' ' + (c.speciesPy || '')).toLowerCase();
+  }
+
+  // 搜索：名称 / 别名 / 花种 / 拼音（全拼或首字母）包含匹配
   function searchColors(model, q) {
     q = String(q || '').trim().toLowerCase();
     if (!q) return [];
     var out = [];
     model.colors.forEach(function (c) {
-      var hay = (c.full + ' ' + c.speciesName + ' ' + c.label + ' ' + (c.alias || '')).toLowerCase();
-      if (hay.indexOf(q) >= 0) out.push(c);
+      if (searchText(c).indexOf(q) >= 0) out.push(c);
     });
     return out;
   }
@@ -282,7 +391,10 @@
     TIER_NAME: TIER_NAME, TIER_LABEL: TIER_LABEL,
     buildModel: buildModel, buildDefaultModel: buildDefaultModel,
     pairKey: pairKey, allowed: allowed, primaryRecipe: primaryRecipe, recipeForPair: recipeForPair,
-    generation: generation, getTree: getTree, plan: plan, canBreedNow: canBreedNow, nextTargets: nextTargets,
-    capStatus: capStatus, formulaText: formulaText, tierName: tierName, tierLabel: tierLabel, searchColors: searchColors
+    generation: generation, getTree: getTree, plan: plan, planMulti: planMulti, schedule: schedule,
+    canBreedNow: canBreedNow, nextTargets: nextTargets,
+    capStatus: capStatus, formulaText: formulaText, tierName: tierName, tierLabel: tierLabel,
+    searchColors: searchColors, searchText: searchText, degradationTimes: degradationTimes,
+    pyOf: pyOf, pyInitials: pyInitials
   };
 });

@@ -142,3 +142,95 @@ test('搜索：别名也能命中，如 香槟雏菊 / 炽夏帝王花 / 松叶�
   expect(P.searchColors(model, '松叶牡丹').some((c) => c.id === 'ice-G')).toBe(false);
   expect(P.searchColors(model, '松叶牡丹').length).toBe(8);
 });
+
+test('拼音搜索：全拼、首字母、花种拼音都能命中', () => {
+  expect(P.searchColors(model, 'qingbaihe').map((c) => c.id)).toContain('lily-C');
+  expect(P.searchColors(model, 'qbh').map((c) => c.id)).toContain('lily-C');
+  const lily = P.searchColors(model, 'baihe').map((c) => c.id);
+  expect(lily.length).toBe(6);
+  expect(P.searchColors(model, 'xiangbinchuju').map((c) => c.id)).toEqual(['daisy-P']);
+  expect(P.searchColors(model, 'xiangbin').map((c) => c.id)).toContain('daisy-P');
+  expect(P.searchColors(model, 'songyemudan').length).toBe(8);
+  expect(P.searchColors(model, 'aiqianniu').length).toBe(6);
+  expect(P.searchColors(model, 'qingbaihe').length).toBe(1);
+  expect(model.colors.get('lily-K').py).toBe('heirongbaihe');
+  expect(model.colors.get('lily-K').pyi).toBe('hrbh');
+});
+
+test('采摘退化次数：蓝 7 / 紫 6 / 金 5，基础色无退化', () => {
+  expect([0, 1, 2, 3].map((t) => P.degradationTimes(t))).toEqual([0, 7, 6, 5]);
+});
+
+test('多目标规划：紫霞百合 + 黑绒百合共用库存池', () => {
+  const res = P.planMulti(model, ['lily-V', 'lily-K'], {}, {});
+  expect(res.ok).toBe(true);
+  expect(res.targets.map((t) => [t.id, t.ok, t.gen, t.alreadyOwned])).toEqual([
+    ['lily-V', true, 1, false],
+    ['lily-K', true, 2, false]
+  ]);
+  // 紫霞：2 株给黑绒当亲本 + 1 株留下 = 3 株；每株紫霞要 2 株青百合
+  expect(res.steps.map((s) => [s.out, s.count])).toEqual([['lily-V', 3], ['lily-K', 1]]);
+  expect(res.buys.map((b) => [b.id, b.count])).toEqual([['lily-C', 6]]);
+});
+
+test('多目标规划：已有 1 株紫霞百合时，会补足当亲本和被留下的份', () => {
+  const res = P.planMulti(model, ['lily-V', 'lily-K'], { 'lily-V': 1 }, {});
+  expect(res.ok).toBe(true);
+  expect(res.targets[0].alreadyOwned).toBe(true);
+  expect(res.steps.map((s) => [s.out, s.count])).toEqual([['lily-V', 2], ['lily-K', 1]]);
+  expect(res.buys.map((b) => [b.id, b.count])).toEqual([['lily-C', 4]]);
+});
+
+test('多目标规划：重复目标只算一次；不可达目标单独标失败', () => {
+  const dup = P.planMulti(model, ['lily-V', 'lily-V', 'lily-V'], {}, {});
+  expect(dup.targets.length).toBe(1);
+  expect(dup.steps.map((s) => [s.out, s.count])).toEqual([['lily-V', 1]]);
+
+  const mixed = P.planMulti(model, ['lily-V', 'petunia-M'], {}, {});
+  expect(mixed.ok).toBe(false);
+  expect(mixed.partial).toBe(true);
+  expect(mixed.targets.map((t) => [t.id, t.ok])).toEqual([['lily-V', true], ['petunia-M', false]]);
+  expect(mixed.missing.map((m) => m.id)).toEqual(['petunia-M']);
+  expect(P.planMulti(model, ['petunia-M'], {}, { includeUnverified: true }).ok).toBe(true);
+});
+
+test('多目标规划：两个目标共用同一个中间色时不会重复生产', () => {
+  // 星漫风铃草（走 淡蓝+绯粉）需要 淡蓝 和 绯粉；同时把 绯粉 当目标：绯粉已被用掉，需要再生产 1 株留着
+  const res = P.planMulti(model, ['bell-F', 'bell-G'], {}, {});
+  expect(res.ok).toBe(true);
+  const counts = Object.fromEntries(res.steps.map((s) => [s.out, s.count]));
+  // 绯粉要做两份（一份留着、一份给星漫当亲本），每份绯粉各要一株浅粉
+  expect(counts['bell-P']).toBe(2);
+  expect(counts['bell-B']).toBe(1);
+  expect(counts['bell-F']).toBe(2);
+  expect(counts['bell-G']).toBe(1);
+  const buys = Object.fromEntries(res.buys.map((b) => [b.id, b.count]));
+  expect(buys).toEqual({ 'bell-W': 4, 'bell-Y': 3, 'bell-C': 1 });
+});
+
+test('最早天数估算：默认今天名额充足时全部第 1 天', () => {
+  const res = P.plan(model, 'bell-G', {}, {});
+  const sch = P.schedule(model, res.steps, {});
+  expect(sch.days).toEqual([1, 1, 1, 1]);
+  expect(sch.totalDays).toBe(1);
+  expect(P.schedule(model, [], {}).totalDays).toBe(0);
+});
+
+test('最早天数估算：蓝色今天已达上限 → 第 2 天', () => {
+  const res = P.plan(model, 'bell-G', {}, {});
+  const sch = P.schedule(model, res.steps, { 1: 10 });
+  expect(sch.days).toEqual([2, 2, 2, 2]);
+  expect(sch.totalDays).toBe(2);
+});
+
+test('最早天数估算：受每日上限约束时按天累加，后续步骤顺延', () => {
+  const res = P.plan(model, 'lily-K', {}, {});
+  // 紫霞百合每次 2 株，蓝色上限每天只有 1 → 分两天，黑绒顺延到第 2 天
+  const sch = P.schedule(model, res.steps, {}, { 0: 10, 1: 1, 2: 8, 3: 6 });
+  expect(sch.days).toEqual([2, 2]);
+  expect(sch.totalDays).toBe(2);
+  // 今天蓝色已得 9（还剩 1 个名额）→ 同样 2 天
+  expect(P.schedule(model, res.steps, { 1: 9 }).totalDays).toBe(2);
+  // 今天蓝色已得 8（还剩 2 个名额）→ 今天就能完成紫霞，黑绒也在今天
+  expect(P.schedule(model, res.steps, { 1: 8 }).days).toEqual([1, 1]);
+});

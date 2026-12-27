@@ -126,14 +126,25 @@
     for (var hr = 0; hr < rows; hr++) { heat.push(new Array(cols).fill(0)); }
     growable.forEach(function (p) { p.openSpaces.forEach(function (q) { heat[q.r][q.c]++; }); });
 
+    // 这一盘能配出哪些花色：把有效配对按子代花色归并
+    var outMap = new Map();
+    validPairs.forEach(function (pair) {
+      var oid = pair.recipe.out;
+      if (!outMap.has(oid)) outMap.set(oid, { id: oid, recipe: pair.recipe, pairs: [], canGrow: 0 });
+      var entry = outMap.get(oid);
+      entry.pairs.push(pair);
+      if (pair.openSpaces.length > 0) entry.canGrow++;
+    });
+    var outputs = Array.from(outMap.values());
+
     return {
       grid: grid, rows: rows, cols: cols, plants: plants, pairs: pairs, issues: issues,
-      heat: heat,
+      heat: heat, outputs: outputs,
       stats: {
         plants: plants.length, openCells: openCells, blocked: blocked,
         pairs: pairs.length, validPairs: validPairs.length, growablePairs: growable.length,
         noSpacePairs: validPairs.length - growable.length, noRecipePairs: pairs.length - validPairs.length,
-        ambiguousPlants: multi.length
+        ambiguousPlants: multi.length, outputs: outputs.length
       }
     };
   }
