@@ -34,7 +34,7 @@
       tab: 'atlas', includeUnverified: false, owned: {}, today: { 0: 0, 1: 0, 2: 0, 3: 0 },
       atlas: { species: 'all', tier: 'all', missing: false, q: '' },
       lookup: { species: 'lily', target: 'lily-K' },
-      planner: { species: 'lily', target: 'lily-K', multi: [], multiOn: false, done: {} },
+      planner: { species: 'lily', target: 'lily-K', multi: [], multiOn: false, done: {}, autoInv: true, deltas: {} },
       garden: { rows: 6, cols: 8, grid: defaultGrid(6, 8), species: 'lily', tool: 'lily-C', showHeat: true, schemes: [], active: null }
     };
   }
@@ -48,6 +48,21 @@
       grid[r][c] = (v === 'X' || model.colors.has(v)) ? v : null;
     }
     return { rows: rows, cols: cols, grid: grid, species: model.species.has(gr.species) ? gr.species : 'lily', showHeat: gr.showHeat !== false };
+  }
+  // 步骤记账记录：{ [key]: { minus: {花色id: 扣掉的数量}, plus: {花色id: 记入的数量} } }
+  function normalizeDeltas(raw) {
+    var out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    Object.keys(raw).forEach(function (k) {
+      var d = raw[k]; if (!d || typeof d !== 'object') return;
+      var m = {}, p = {};
+      ['minus', 'plus'].forEach(function (side) {
+        var src = d[side]; if (!src || typeof src !== 'object') return;
+        Object.keys(src).forEach(function (id) { var n = src[id] | 0; if (model.colors.has(id) && n > 0) (side === 'minus' ? m : p)[id] = Math.min(2, n); });
+      });
+      out[String(k)] = { minus: m, plus: p };
+    });
+    return out;
   }
   function load() {
     var st = defaultState();
@@ -70,6 +85,8 @@
           if (saved.planner.done && typeof saved.planner.done === 'object') {
             Object.keys(saved.planner.done).forEach(function (k) { if (saved.planner.done[k]) st.planner.done[String(k)] = true; });
           }
+          st.planner.autoInv = saved.planner.autoInv !== false;
+          st.planner.deltas = normalizeDeltas(saved.planner.deltas);
         }
         if (saved.garden) {
           var gr = saved.garden;
@@ -96,7 +113,7 @@
     return st;
   }
   var state = load();
-  var ui = { atlasSpecies: 'lily', plannerSpecies: state.planner.species, highlight: null, highlightTimer: null, gardenUndo: [], gardenRedo: [] };
+  var ui = { atlasSpecies: 'lily', plannerSpecies: state.planner.species, highlight: null, highlightTimer: null, gardenUndo: [], gardenRedo: [], plannerFlash: null, stepMap: {} };
   var saveTimer = null;
   function cloneGrid(grid) { return grid.map(function (row) { return row.slice(); }); }
   function schemeById(id) {
@@ -121,7 +138,7 @@
   function setTab(tab) {
     if (TABS.indexOf(tab) < 0) tab = 'atlas';
     state.tab = tab;
-    ui.invFlash = null; ui.multiFlash = null; ui.invQuickText = '';
+    ui.invFlash = null; ui.multiFlash = null; ui.invQuickText = ''; ui.plannerFlash = null;
     try { history.replaceState(null, '', '#' + tab); } catch (e) { location.hash = tab; }
     render();
   }
@@ -284,9 +301,11 @@
         var tag = s.status === 'verified' ? '' : ' <span class="tag warn">待验证</span>';
         var day = sch && sch.days && sch.days[i] ? '<span class="tag good">' + dayLabel(sch.days[i]) + '</span>' : '';
         var key = stepKey(s);
+        if (checkable) ui.stepMap[key] = s;
         var done = checkable && !!state.planner.done[key];
+        var tip = done ? '已完成，点击取消' : (state.planner.autoInv ? '标记这一步已完成，并自动记账：用掉亲本、收进子代' : '标记这一步已完成（不改库存）');
         var mark = checkable
-          ? '<button type="button" class="step-check' + (done ? ' on' : '') + '" data-pl-done="' + esc(key) + '" aria-pressed="' + (done ? 'true' : 'false') + '" title="' + (done ? '已完成，点击取消' : '标记这一步已完成') + '">' + (done ? '✓' : '') + '</button>'
+          ? '<button type="button" class="step-check' + (done ? ' on' : '') + '" data-pl-done="' + esc(key) + '" aria-pressed="' + (done ? 'true' : 'false') + '" title="' + esc(tip) + '">' + (done ? '✓' : '') + '</button>'
           : '<span class="no">' + (i + 1) + '</span>';
         return '<li class="step' + (done ? ' done' : '') + '">' + mark + '<div class="body">' +
           formulaHTML(s.a, s.b, s.out) +
@@ -336,7 +355,7 @@
   }
   function applyQuickInventory(replaceAll) {
     var ta = $('#inv-quick-text'); if (!ta) return;
-    ui.invQuickText = ta.value;
+    ui.invQuickText = ta.value; ui.plannerFlash = null;
     var parsed = parseQuickInventory(ta.value);
     var ids = Object.keys(parsed.counts);
     if (!ids.length) {
@@ -344,6 +363,7 @@
       renderPlanner(); return;
     }
     if (replaceAll) state.owned = {};
+    state.planner.deltas = {};
     ids.forEach(function (id) {
       var before = replaceAll ? 0 : (state.owned[id] || 0);
       state.owned[id] = Math.min(2, before + parsed.counts[id]);
@@ -428,8 +448,68 @@
   }
   function capsHTML() { return '<div class="caps">' + P.capStatus(state.today).map(capHTML).join('') + '</div>'; }
 
+  function plannerFlashHTML() {
+    if (!ui.plannerFlash) return '';
+    var canUndo = Object.keys(state.planner.deltas || {}).length > 0;
+    return '<div class="note pl-flash" style="margin-top:10px;background:var(--accent-soft);color:var(--accent-deep)">' + esc(ui.plannerFlash) +
+      (canUndo ? ' <button type="button" class="btn sm ghost" data-act="pl-undo-book" style="margin-left:6px">撤销这一步记账</button>' : '') + '</div>';
+  }
+  // 撤销最近一次自动记账：把用掉的亲本放回、收进的收获收回
+  function undoLastBooking() {
+    var pl = state.planner, keys = Object.keys(pl.deltas || {});
+    if (!keys.length) return false;
+    keys.forEach(function (k) { rollbackDelta(pl.deltas[k]); });
+    pl.deltas = {}; pl.done = {};
+    ui.plannerFlash = '已撤销上一步记账：用掉的亲本放回库存，收进的收获收回，培育计划已重新计算。';
+    return true;
+  }
+  // 把库存按记账记录回滚
+  function rollbackDelta(d) {
+    Object.keys(d.plus || {}).forEach(function (id) {
+      var n = d.plus[id] || 0; if (!n) return;
+      var left = Math.max(0, (state.owned[id] || 0) - n);
+      if (left > 0) state.owned[id] = left; else delete state.owned[id];
+    });
+    Object.keys(d.minus || {}).forEach(function (id) {
+      var n = d.minus[id] || 0; if (!n) return;
+      state.owned[id] = Math.min(2, (state.owned[id] || 0) + n);
+    });
+  }
+  // 点击步骤前的圆圈：
+  //  - 自动记账开：扣掉这一步用掉的亲本、把收获记进库存，然后清空勾选（计划会按新库存重算）
+  //  - 自动记账关：只切换完成标记，不动库存
+  function toggleStepDone(key) {
+    var pl = state.planner, s = ui.stepMap && ui.stepMap[key];
+    if (pl.done[key]) { delete pl.done[key]; ui.plannerFlash = null; return; }
+    if (!pl.autoInv || !s) { pl.done[key] = true; ui.plannerFlash = null; return; }
+    var need = {};
+    if (s.a === s.b) need[s.a] = 2; else { need[s.a] = 1; need[s.b] = 1; }
+    var minus = {}, plus = {}, usedTxt = [], lack = [];
+    Object.keys(need).forEach(function (id) {
+      var have = state.owned[id] || 0, take = Math.min(have, need[id]);
+      if (take > 0) { minus[id] = take; state.owned[id] = have - take; if (!state.owned[id]) delete state.owned[id]; }
+      if (take < need[id]) lack.push(C(id).full + ' 缺 ' + (need[id] - take) + ' 株');
+      usedTxt.push(C(id).full + '×' + need[id]);
+    });
+    var before = state.owned[s.out] || 0;
+    var after = Math.min(2, before + (s.count || 0));
+    if (after > before) plus[s.out] = after - before;
+    if (after > 0) state.owned[s.out] = after;
+    if (!Object.keys(minus).length && !Object.keys(plus).length) {
+      if (after > 0 && state.owned[s.out] !== after) state.owned[s.out] = after;
+      ui.plannerFlash = '这一步没有改动库存：亲本不在库存里，' + C(s.out).full + ' 也已经记满（2 株及以上）。先在「我的库存」里点选或粘贴补齐再勾；不需要记账的话，可以关掉上面的「完成后自动记账」。';
+      return;
+    }
+    // 计划马上会按新库存重算，之前的勾选清空；这次的变动记下来，方便在提示条上撤销
+    pl.done = {}; pl.deltas = {};
+    pl.deltas[key] = { minus: minus, plus: plus };
+    var gotTxt = plus[s.out] ? '收进 ' + C(s.out).full + '×' + plus[s.out] : C(s.out).full + ' 已在库存里（记满 2 株及以上），不重复记';
+    ui.plannerFlash = '已记账：用掉 ' + usedTxt.join('、') + (lack.length ? '（' + lack.join('、') + '，只扣了库存里有的）' : '') + ' → ' + gotTxt + '。库存和培育计划已按实际更新。';
+  }
+
   function renderPlanner() {
     var pl = state.planner, o = opts(), inv = invInput();
+    ui.stepMap = {};
     var c = C(pl.target), invSp = ui.plannerSpecies;
     var picker = pl.multiOn
       ? speciesColorPicker('pl', pl.species, '', { multi: pl.multi })
@@ -452,6 +532,7 @@
           picker + multiBox + '</div>' +
         '<div class="card"><h2>② 我的库存（可选）</h2>' +
           '<p class="small muted" style="margin:0 0 8px">告诉工具你手里已经有哪些花，规划时会优先用掉它们。点花色切换数量：没有 → 1 株 → 2 株及以上。和图鉴的「已拥有」是同一份数据。</p>' +
+          '<p class="small muted" style="margin:0 0 8px">不用先列总表：照游戏里的仓库点一遍就行，工具只需要区分「1 株」和「2 株及以上」，超过 2 株都按 2 株以上记。</p>' +
           '<div class="chips" id="pl-inv-species">' + model.speciesOrder.map(function (sid) {
             return '<button class="chip' + (sid === invSp ? ' on' : '') + '" data-pl-inv-species="' + sid + '">' + esc(S(sid).name) + '<span class="n">' + ownedCount(sid) + '/' + S(sid).colors.length + '</span></button>';
           }).join('') + '</div>' +
@@ -460,6 +541,8 @@
             return '<button class="ichip n' + n + '" data-inv="' + x.id + '" title="' + esc(x.full) + '：点击切换持有数量">' + sw(x.id, 'xs') + esc(x.label) + ' <span class="cnt">' + (n >= 2 ? '2+' : n) + '</span></button>';
           }).join('') + '</div>' +
           '<div class="row" style="margin-top:10px"><span class="small muted">已标记 ' + Object.keys(inv).length + ' 种花色</span><span class="spacer"></span><button class="btn sm ghost" data-act="inv-clear">清空库存</button></div>' +
+          '<div class="row" style="margin-top:8px"><button type="button" class="btn sm' + (pl.autoInv ? ' on' : '') + '" data-act="pl-auto-inv" aria-pressed="' + (pl.autoInv ? 'true' : 'false') + '">完成后自动记账：' + (pl.autoInv ? '开' : '关') + '</button>' +
+          '<span class="small muted">' + (pl.autoInv ? '在培育步骤前打勾，会自动用掉亲本、收进子代，并按新库存重算剩下的步骤' : '打勾只做完成标记，不改库存') + '</span></div>' +
           '<details class="inv-quick"' + (ui.invFlash ? ' open' : '') + '><summary>快捷录入 / 粘贴仓库</summary>' +
             '<p class="small muted" style="margin:8px 0 6px">一行一种：<code>青百合 3</code>、<code>青百合：4</code> 或 <code>青百合×2</code>；也可以整段粘贴文本（例如扫描工具导出的 <code>inventory_latest.md</code> 里带「花名[品质]：数量」的行，认得的会算进去，其他行自动忽略）。同名多行会累加。工具只记「1 株 / 2 株及以上」，超过 2 株按 2 株算。</p>' +
             '<textarea id="inv-quick-text" rows="3" placeholder="例：&#10;青百合 4&#10;白风铃草 ×2&#10;黄百合：1">' + esc(ui.invQuickText || '') + '</textarea>' +
@@ -484,7 +567,7 @@
       ? '<div class="note warn" style="margin-top:10px">今日' + P.tierName(c.tier) + '色新增已达上限（' + state.today[c.tier] + ' / ' + MECH.caps.value[c.tier] + '）：就算现在配好，今天也收不到新的' + P.tierName(c.tier) + '色子代，可以先准备前面的步骤。</div>' : '';
     if (c.base) {
       var succ = successorsOf(c.id);
-      return head + '<div class="note" style="margin-top:12px">这是基础色，可以直接买种子或向朋友要，不需要培育。</div>' +
+      return head + plannerFlashHTML() + '<div class="note" style="margin-top:12px">这是基础色，可以直接买种子或向朋友要，不需要培育。</div>' +
         (succ.length ? '<h3 style="margin-top:14px">它做亲本能配出</h3><ol class="step-list">' + succ.map(function (r) {
           return '<li class="step"><div class="body">' + formulaHTML(r.a, r.b, r.out) + '<div class="meta"><span class="tag">' + P.tierName(C(r.out).tier) + P.tierLabel(C(r.out).tier) + '</span>' + (r.a === r.b ? '<span class="tag">自交 · 需 2 株</span>' : '') + (r.status !== 'verified' ? '<span class="tag warn">待验证</span>' : '') + '</div></div></li>';
         }).join('') + '</ol>' : '<div class="note" style="margin-top:10px">它目前不是任何已知配方的亲本。</div>') +
@@ -521,12 +604,12 @@
           '<div class="small muted" style="margin-top:8px">可以先看「配方反查」，或等社区验证新配方后更新数据。</div>';
       }
     }
-    return head + capNote + body + nowSectionHTML(inv, o);
+    return head + plannerFlashHTML() + capNote + body + nowSectionHTML(inv, o);
   }
 
   function plannerMultiHTML(ids, inv, o) {
     var head = '<div class="result-head"><div><div class="big">多目标规划</div><div class="small muted" style="margin-top:3px">所有目标共用同一份库存池：同一株花只当一次亲本，目标之间互相需要时也不会重复占用</div></div></div>';
-    if (!ids.length) return head + '<div class="note" style="margin-top:12px">在左边点选 1–5 个想要的花色，这里会一起算出要买哪些基础色、按什么顺序配、每个目标最快第几天。</div>' + nowSectionHTML(inv, o);
+    if (!ids.length) return head + plannerFlashHTML() + '<div class="note" style="margin-top:12px">在左边点选 1–5 个想要的花色，这里会一起算出要买哪些基础色、按什么顺序配、每个目标最快第几天。</div>' + nowSectionHTML(inv, o);
     var res = P.planMulti(model, ids, inv, o);
     var html = head + '<div class="multi-list">' + res.targets.map(function (t) {
       var tc = C(t.id);
@@ -537,14 +620,14 @@
       html += '<div class="note warn" style="margin-top:10px">下面这些花色按当前采用的配方表算不出来：' + res.missing.map(function (m) { return esc(C(m.id).full); }).join('、') + '。' +
         (res.missing.some(function (m) { return C(m.id).species === 'petunia'; }) && !o.includeUnverified ? '矮牵牛的配方待验证，可在右上角打开「含待验证配方」。' : '') + '</div>';
     }
-    if (!res.partial) return html + '<div class="note" style="margin-top:10px">这些目标都还算不出培育路线，先把其中一个换成别的花色试试。</div>' + nowSectionHTML(inv, o);
+    if (!res.partial) return html + plannerFlashHTML() + '<div class="note" style="margin-top:10px">这些目标都还算不出培育路线，先把其中一个换成别的花色试试。</div>' + nowSectionHTML(inv, o);
     var sch = P.schedule(model, res.steps, state.today);
     html += '<h3 style="margin-top:14px">要准备的基础色（合计）</h3>' + (res.buys.length ? stepsHTML([], res.buys) : '<div class="small muted">库存已经凑齐，不需要再买。</div>');
     html += '<h3 style="margin-top:14px">培育顺序（已合并重复步骤）</h3>' + (res.steps.length ? stepsHTML(res.steps, [], sch, true) : '<div class="small muted">库存里已经有全部目标，不需要额外步骤。</div>');
     html += '<div class="note" style="margin-top:12px">「这一对亲本可收 N 株」是几个目标加起来的数量。勾选左边的圆圈可以标记已完成。' +
       (sch.totalDays > 1 ? '按每日品质上限估算，全部集齐最快约第 ' + sch.totalDays + ' 天。' : '按每日品质上限估算，最快今天就能开配。') +
       '每天浇水、新芽是否长出都要看运气。</div>';
-    return html + nowSectionHTML(inv, o);
+    return html + plannerFlashHTML() + nowSectionHTML(inv, o);
   }
 
   function nowSectionHTML(inv, o) {
@@ -801,7 +884,7 @@
     return {
       app: 'xbgd-garden', version: 1, exportedAt: new Date().toISOString(), dataVersion: MECH.dataVersion,
       includeUnverified: state.includeUnverified, owned: state.owned, today: state.today,
-      planner: { species: state.planner.species, target: state.planner.target, multi: state.planner.multi, multiOn: state.planner.multiOn, done: state.planner.done },
+      planner: { species: state.planner.species, target: state.planner.target, multi: state.planner.multi, multiOn: state.planner.multiOn, done: state.planner.done, autoInv: state.planner.autoInv, deltas: state.planner.deltas },
       atlas: state.atlas, lookup: state.lookup,
       garden: { rows: state.garden.rows, cols: state.garden.cols, grid: state.garden.grid, tool: state.garden.tool, species: state.garden.species, showHeat: state.garden.showHeat, schemes: state.garden.schemes, active: state.garden.active }
     };
@@ -842,6 +925,8 @@
     if (d.planner && d.planner.done && typeof d.planner.done === 'object') Object.keys(d.planner.done).forEach(function (k) { if (d.planner.done[k]) state.planner.done[String(k)] = true; });
     state.planner.multi = (d.planner && Array.isArray(d.planner.multi)) ? d.planner.multi.filter(function (id, i, arr) { return model.colors.has(id) && !C(id).base && arr.indexOf(id) === i; }).slice(0, 5) : [];
     state.planner.multiOn = !!(d.planner && d.planner.multiOn);
+    state.planner.autoInv = !(d.planner && d.planner.autoInv === false);
+    state.planner.deltas = normalizeDeltas(d.planner && d.planner.deltas);
     if (d.planner && model.colors.has(d.planner.target)) { state.planner.target = d.planner.target; state.planner.species = C(d.planner.target).species; ui.plannerSpecies = state.planner.species; }
     if (d.lookup && model.colors.has(d.lookup.target)) { state.lookup.target = d.lookup.target; state.lookup.species = C(d.lookup.target).species; }
     if (d.atlas) {
@@ -867,7 +952,7 @@
         if (gt === 'open' || gt === 'block' || model.colors.has(gt)) state.garden.tool = gt;
       }
     }
-    ui.gardenUndo = []; ui.gardenRedo = []; ui.highlight = null; ui.invFlash = null; ui.multiFlash = null;
+    ui.gardenUndo = []; ui.gardenRedo = []; ui.highlight = null; ui.invFlash = null; ui.multiFlash = null; ui.plannerFlash = null; ui.invQuickText = '';
     ui.exportMsg = '已恢复导入的进度：' + Object.keys(state.owned).length + ' 种已拥有花色' + (state.garden.schemes.length ? '、' + state.garden.schemes.length + ' 套花圃方案' : '') + '。';
     render(); save();
     return true;
@@ -880,7 +965,7 @@
       '<div class="card"><h2>怎么用</h2><ol class="src-list" style="margin:0;padding-left:20px;line-height:1.75">' +
         '<li><b>图鉴</b>：按花种、品质筛选全部 93 个花色；搜索支持名称、别名和拼音（如 香槟、松叶牡丹、qingbaihe、qbh）。卡片上会标出蓝色以上花色的采摘退化次数（蓝 7 / 紫 6 / 金 5）。点数量按钮标记已拥有的花（未拥有 → 1 株 → 2 株及以上）。</li>' +
         '<li><b>配方反查</b>：选一个花色，看它的亲本、需要的基础色和培育顺序；基础色和杂交色都会列出「它能配出什么」。</li>' +
-        '<li><b>培育规划</b>：库存可以逐格点，也可以在「快捷录入 / 粘贴仓库」里一行写一个「花名 数量」批量填。选好目标后列出要买的基础色、培育顺序、每一步最早第几天能收（结合今日上限估算），步骤可勾选完成。打开「多目标一起规划」可以同时规划 1–5 个花色，共用一份库存，同一株花不会重复使用。</li>' +
+        '<li><b>培育规划</b>：库存可以逐格点，也可以在「快捷录入 / 粘贴仓库」里一行写一个「花名 数量」批量填。选好目标后列出要买的基础色、培育顺序、每一步最早第几天能收（结合今日上限估算）。<b>完成后自动记账</b>默认开启：每配完一步，在步骤前打勾，工具会自动从库存里扣掉这一步用掉的亲本（青百合×青百合要 2 株，不同花色各 1 株；库存不够时只扣有的并提示），把收获记进库存（最多记到「2 株及以上」），再按新库存重算剩下的步骤；配错了可以点提示条上的「撤销这一步记账」。不需要改库存时，可以在「我的库存」下方把自动记账关掉，打勾就只做完成标记。打开「多目标一起规划」可以同时规划 1–5 个花色，共用一份库存，同一株花不会重复使用。</li>' +
         '<li><b>花圃校验</b>：把花圃按格子摆出来，自动找出有效配对、被围死没空位、串色风险，并标出哪些空地能冒新芽；右侧列出「本盘能配出哪些花色」。支持撤销 / 重做（Ctrl+Z / Ctrl+Y），可以把多套布局保存成方案随时切换。</li>' +
       '</ol></div>' +
       '<div class="card"><h2>数据与口径</h2>' +
@@ -973,7 +1058,7 @@
     }
 
     // 规划
-    if ((el = t.closest('[data-pl-species]'))) { var ps = el.dataset.plSpecies; state.planner.species = ps; if (!state.planner.multiOn) state.planner.target = firstColorOf(ps, true); ui.multiFlash = null; renderPlanner(); save(); return; }
+    if ((el = t.closest('[data-pl-species]'))) { var ps = el.dataset.plSpecies; state.planner.species = ps; if (!state.planner.multiOn) state.planner.target = firstColorOf(ps, true); ui.multiFlash = null; ui.plannerFlash = null; renderPlanner(); save(); return; }
     if ((el = t.closest('[data-pl-color]'))) {
       var picked = el.dataset.plColor;
       if (state.planner.multiOn) {
@@ -986,30 +1071,32 @@
       } else {
         state.planner.target = picked;
       }
-      renderPlanner(); save(); return;
+      ui.plannerFlash = null; renderPlanner(); save(); return;
     }
     if ((el = t.closest('[data-act="pl-multi-toggle"]'))) {
-      state.planner.multiOn = !state.planner.multiOn; ui.multiFlash = null; renderPlanner(); save(); return;
+      state.planner.multiOn = !state.planner.multiOn; ui.multiFlash = null; ui.plannerFlash = null; renderPlanner(); save(); return;
     }
     if ((el = t.closest('[data-pl-multi-remove]'))) {
       var rmId = el.dataset.plMultiRemove;
       state.planner.multi = state.planner.multi.filter(function (x) { return x !== rmId; });
-      ui.multiFlash = null; renderPlanner(); save(); return;
+      ui.multiFlash = null; ui.plannerFlash = null; renderPlanner(); save(); return;
     }
     if ((el = t.closest('[data-act="pl-multi-clear"]'))) {
-      state.planner.multi = []; ui.multiFlash = null; renderPlanner(); save(); return;
+      state.planner.multi = []; ui.multiFlash = null; ui.plannerFlash = null; renderPlanner(); save(); return;
     }
-    if ((el = t.closest('[data-pl-done]'))) {
-      var dk = el.dataset.plDone;
-      if (state.planner.done[dk]) delete state.planner.done[dk]; else state.planner.done[dk] = true;
+    if ((el = t.closest('[data-pl-done]'))) { toggleStepDone(el.dataset.plDone); renderPlanner(); save(); return; }
+    if ((el = t.closest('[data-act="pl-auto-inv"]'))) {
+      state.planner.autoInv = !state.planner.autoInv; ui.plannerFlash = null;
+      state.planner.done = {}; state.planner.deltas = {};
       renderPlanner(); save(); return;
     }
+    if ((el = t.closest('[data-act="pl-undo-book"]'))) { if (undoLastBooking()) { renderPlanner(); save(); } return; }
     if ((el = t.closest('[data-act="inv-quick-apply"]'))) { applyQuickInventory(false); return; }
     if ((el = t.closest('[data-act="inv-quick-replace"]'))) { applyQuickInventory(true); return; }
     if ((el = t.closest('[data-pl-inv-species]'))) { ui.plannerSpecies = el.dataset.plInvSpecies; renderPlanner(); return; }
     if ((el = t.closest('[data-inv]'))) {
       var iid = el.dataset.inv;
-      ui.invFlash = null;
+      ui.invFlash = null; ui.plannerFlash = null; state.planner.deltas = {};
       cycleOwn(iid);
       // 只重绘库存区域与右侧结果，避免整页滚动跳动
       renderPlanner(); save(); return;
@@ -1017,7 +1104,7 @@
     if ((el = t.closest('[data-act="inv-clear"]'))) {
       if (!Object.keys(state.owned).length) return;
       if (window.confirm('确定清空已标记的库存（' + Object.keys(state.owned).length + ' 种花色）吗？图鉴里的已拥有标记也会一起清空。')) {
-        state.owned = {}; ui.invFlash = null; ui.invQuickText = ''; renderPlanner(); save();
+        state.owned = {}; state.planner.deltas = {}; ui.invFlash = null; ui.invQuickText = ''; ui.plannerFlash = null; renderPlanner(); save();
       }
       return;
     }
@@ -1138,7 +1225,7 @@
         try { localStorage.removeItem(STORE); } catch (err) { /* ignore */ }
         state = defaultState();
         ui.plannerSpecies = state.planner.species; ui.highlight = null;
-        ui.gardenUndo = []; ui.gardenRedo = []; ui.invFlash = null; ui.multiFlash = null; ui.invQuickText = '';
+        ui.gardenUndo = []; ui.gardenRedo = []; ui.invFlash = null; ui.multiFlash = null; ui.invQuickText = ''; ui.plannerFlash = null;
         render(); save();
       }
       return;
